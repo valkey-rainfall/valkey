@@ -2131,6 +2131,12 @@ void fbtreeResetIterator(fbtreeIterator *iterator) {
     it->state = ITER_AT_POSITION;
 }
 
+/* The iterator entry points sit at a cache line start. Their code is the same
+ * before and after the fbtree.c split, but the LTO link on
+ * x86 placed them 16 B into a line and ZRANGE over 100 members got 5-6% slower
+ * (measured on x86); on Graviton the placement did not change. */
+#define FBT_HOT_ALIGN __attribute__((aligned(64)))
+
 void fbtreeInitIterator(fbtreeIterator *iterator, fbtreeIndex *fbt) {
     iter *it = iteratorFromOpaque(iterator);
     it->fbt = fbt->root ? fbt : NULL;
@@ -2144,7 +2150,7 @@ fbtreeIndex *fbtreeIteratorGetIndex(fbtreeIterator *iterator) {
     return iteratorFromOpaque(iterator)->fbt;
 }
 
-fbtreeItem fbtreeNext(fbtreeIterator *iterator) {
+FBT_HOT_ALIGN fbtreeItem fbtreeNext(fbtreeIterator *iterator) {
     iter *it = iteratorFromOpaque(iterator);
     if (!it->fbt) return NULL;
     if (it->state == ITER_PAST_END) return NULL;
@@ -2169,7 +2175,7 @@ fbtreeItem fbtreeNext(fbtreeIterator *iterator) {
     return NULL;
 }
 
-fbtreeItem fbtreePrev(fbtreeIterator *iterator) {
+FBT_HOT_ALIGN fbtreeItem fbtreePrev(fbtreeIterator *iterator) {
     iter *it = iteratorFromOpaque(iterator);
     if (!it->fbt) return NULL;
     if (it->state == ITER_BEFORE_START) return NULL;
@@ -2222,7 +2228,7 @@ fbtreeItem fbtreePeekPrev(fbtreeIterator *iterator) {
     return NULL;
 }
 
-void fbtreeSeekToRank(fbtreeIterator *iterator, unsigned long rank) {
+FBT_HOT_ALIGN void fbtreeSeekToRank(fbtreeIterator *iterator, unsigned long rank) {
     iter *it = iteratorFromOpaque(iterator);
     if (!it->fbt || !it->fbt->root) {
         it->current_leaf = NULL;
