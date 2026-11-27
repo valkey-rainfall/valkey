@@ -24,6 +24,8 @@ size_t ZT_NAME(Buckets)(const ZT_T *t);
 bool ZT_NAME(IsRehashing)(const ZT_T *t);
 /* Starts loading the home bucket(s) of a hash (both tables while rehashing). */
 void ZT_NAME(PrefetchHash)(const ZT_T *t, uint64_t hash);
+/* Fork child only: releases the bucket arrays (MADV_DONTNEED); the table must not be used afterwards. */
+void ZT_NAME(Dismiss)(ZT_T *t);
 /* While paused (counted), lookups and writes do no incremental rehash steps. */
 void ZT_NAME(PauseRehashing)(ZT_T *t);
 void ZT_NAME(ResumeRehashing)(ZT_T *t);

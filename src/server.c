@@ -884,6 +884,8 @@ void updateDictResizePolicy(void) {
     /* Leaf compaction in B+tree sorted sets rewrites node pages the same way
      * a rehash does, so it follows the same fork-aware policy. */
     orderedIndexSetCompactionAllowed(server.in_fork_child == CHILD_TYPE_NONE && !hasActiveChildProcess());
+    /* The member tables of sorted sets follow it too (zsettab.h). */
+    zsetTableSetResizePolicy(server.in_fork_child != CHILD_TYPE_NONE ? 2 : hasActiveChildProcess() ? 1 : 0);
 }
 
 const char *strChildType(int type) {

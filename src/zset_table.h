@@ -72,6 +72,8 @@ void zsetTableMovedBatch(const OrderedIndexItem *const *old_items, const Ordered
 typedef void (*zsetTableScanFn)(void *privdata, const OrderedIndexItem *item);
 unsigned long zsetTableScan(struct zset *zs, unsigned long cursor, zsetTableScanFn fn, void *privdata);
 bool zsetTableFairRandom(zsetTable *t, OrderedIndexItem **item);
+/* Fork child only: releases the bucket arrays to the OS (the table is unusable after). */
+void zsetTableDismiss(zsetTable *t);
 /* Reallocates the table's own blocks (entries need no change). */
 void zsetTableDefrag(struct zset *zs, void *(*defragfn)(void *));
 void zsetTablePauseRehashing(zsetTable *t);
@@ -82,6 +84,8 @@ void zsetTablePauseAutoShrink(struct zset *zs);
 void zsetTableResumeAutoShrink(struct zset *zs);
 /* Runs incremental rehash steps; true while a rehash is still running. */
 bool zsetTableRehashSteps(zsetTable *t, int steps);
+/* Fork-aware resize policy: 0 allow, 1 avoid (child active), 2 forbid (in a child); see zsettab.h. */
+void zsetTableSetResizePolicy(int policy);
 /* Table entries rewritten because their record moved (process wide, INFO
  * stats zset_index_moves). */
 extern long long zset_table_rewrites;

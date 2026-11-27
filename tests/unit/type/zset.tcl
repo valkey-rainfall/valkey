@@ -3647,6 +3647,79 @@ start_server [list overrides [list save ""] tags {"zset needs:debug external:ski
         return $seen
     }
 
+    test {ZSET table does not shrink while a child process exists} {
+        # The member table follows the fork-aware resize policy of the generic
+        # hashtable (zsetTableSetResizePolicy, wired from updateDictResizePolicy):
+        # while a save child is alive the parent must not shrink the table, so
+        # its bucket arrays are not rewritten under copy-on-write.
+        r del myzset
+        set elements {}
+        for {set i 0} {$i < 20000} {incr i} { lappend elements $i $i }
+        r zadd myzset {*}$elements
+        assert_encoding btree myzset
+        lassign [zset_table_stats myzset] fmt n big reh
+        assert_equal 20000 $n
+        assert_morethan $big 1000
+
+        # Keep a save child alive for the whole shrink window (10 s per key).
+        r config set rdb-key-save-delay 10000000
+        r bgsave
+        wait_for_condition 10 100 {
+            [s rdb_bgsave_in_progress] eq 1
+        } else {
+            fail "bgsave did not start in time"
+        }
+
+        # Delete almost everything and drive shrink attempts (zrem of a scratch
+        # member) and rehash steps (zscore). With the child alive the table must
+        # not shrink: the bucket count stays in a large size class.
+        r zremrangebyrank myzset 1 -1
+        assert_equal 1 [r zcard myzset]
+        for {set k 0} {$k < 20} {incr k} {
+            r zadd myzset 0 settle-member
+            r zrem myzset settle-member
+            for {set i 0} {$i < 300} {incr i} { r zscore myzset 0 }
+        }
+        lassign [zset_table_stats myzset] fmt n held reh
+        assert_equal 1 $n
+        assert_morethan $held [expr {$big / 16}]
+
+        exec kill -9 [get_child_pid 0]
+        waitForBgsave r
+        r config set rdb-key-save-delay 0
+
+        # With no child the same operations shrink the table by many classes.
+        zset_table_settle myzset 0
+        lassign [zset_table_stats myzset] fmt n small reh
+        assert_equal no $reh
+        assert_lessthan $small [expr {$big / 16}]
+    } {} {needs:debug needs:local-process}
+
+    test {ZSET fork child dismisses the member table and still saves it correctly} {
+        # In the save child dismissObjectBeforeSave drops the table's bucket
+        # arrays (MADV_DONTNEED) before the key is saved; the save reads the
+        # ordered index, not the table, so the RDB must still be complete.
+        r del myzset
+        set elements {}
+        for {set i 0} {$i < 20000} {incr i} { lappend elements $i "member:$i" }
+        r zadd myzset {*}$elements
+        assert_encoding btree myzset
+        set before [r debug digest-value myzset]
+
+        r config set rdb-key-save-delay 0
+        r bgsave
+        waitForBgsave r
+
+        # Load the child-written RDB back and compare: if the child had dropped
+        # anything the save needs, the digest or the count would differ.
+        r debug reload nosave
+        assert_encoding btree myzset
+        assert_equal 20000 [r zcard myzset]
+        assert_equal $before [r debug digest-value myzset]
+        assert_equal 0 [r zscore myzset "member:0"]
+        assert_equal 19999 [r zscore myzset "member:19999"]
+    } {} {needs:debug needs:local-process}
+
     test {ZSET table: ZSCAN during a rehash returns every member exactly once} {
         # With two tables live, the scan emitted the members of the old
         # table's wide buckets once per overlapping new bucket (2-3 times each).

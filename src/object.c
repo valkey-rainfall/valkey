@@ -863,6 +863,15 @@ void dismissSetObject(robj *o, size_t size_hint) {
     }
 }
 
+/* Called in the fork child before an object is saved. The compact table of a
+ * btree zset is never read while saving (the save walks the ordered index),
+ * and the parent writes to it at random positions, so every page it touches
+ * would be copied. Drop the bucket arrays in the child now: the parent then
+ * writes them without a copy. */
+void dismissObjectBeforeSave(robj *o) {
+    if (o->type == OBJ_ZSET && objectGetEncoding(o) == OBJ_ENCODING_BTREE) zsetTableDismiss(((zset *)objectGetVal(o))->tab);
+}
+
 /* See dismissObject() */
 void dismissZsetObject(robj *o, size_t size_hint) {
     if (objectGetEncoding(o) == OBJ_ENCODING_BTREE) {
@@ -874,9 +883,6 @@ void dismissZsetObject(robj *o, size_t size_hint) {
         if (size_hint / len >= server.page_size) {
             orderedIndexDismissMemory(zs->oi);
         }
-
-        /* The compact table has no dismiss walk; its buckets are a few large
-         * blocks and stay shared (copy-on-write) with the parent. */
     } else if (objectGetEncoding(o) == OBJ_ENCODING_LISTPACK) {
         dismissMemory(objectGetVal(o), lpBytes((unsigned char *)objectGetVal(o)));
     } else {

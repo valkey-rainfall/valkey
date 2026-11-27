@@ -45,6 +45,15 @@
 
 #define ZSETTAB_BATCH_MAX 16
 
+/* Fork-aware resize policy, as hashtable.c's. 0 = allow (grow at FILL_HIGH, shrink
+ * at FILL_LOW); 1 = avoid (a fork child is active: grow only when the table is nearly full of its
+ * slots, 95%, and never shrink, so the bucket arrays are not rewritten under copy-on-write);
+ * 2 = forbid (inside a fork child: no resize at all). */
+extern int zsettabResizePolicy;
+#define ZSETTAB_RESIZE_ALLOW 0
+#define ZSETTAB_RESIZE_AVOID 1
+#define ZSETTAB_RESIZE_FORBID 2
+
 #define ZT_HANDLE uint64_t
 #define ZT_T zsettab5
 #define ZT_TYPE zsettab5Type

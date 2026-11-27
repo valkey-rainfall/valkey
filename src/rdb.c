@@ -1550,6 +1550,7 @@ ssize_t rdbSaveDb(rio *rdb, int dbid, int rdbflags, int rdbver, long *key_counte
 
         initStaticStringObject(key, keystr);
         expire = objectGetExpire(o);
+        if (server.in_fork_child) dismissObjectBeforeSave(o);
         if ((res = rdbSaveKeyValuePair(rdb, &key, o, expire, dbid, rdbver)) < 0) goto werr;
         written += res;
 

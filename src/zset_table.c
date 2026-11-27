@@ -511,6 +511,13 @@ void zsetTableDefrag(zset *zs, void *(*defragfn)(void *)) {
     }
 }
 
+void zsetTableDismiss(zsetTable *t) {
+    if (isPtr8(t))
+        zsettab8Dismiss(t8(t));
+    else
+        zsettab5Dismiss(t5(t));
+}
+
 void zsetTablePauseRehashing(zsetTable *t) {
     if (isPtr8(t))
         zsettab8PauseRehashing(t8(t));
@@ -545,4 +552,8 @@ bool zsetTableRehashSteps(zsetTable *t, int steps) {
 
 bool zsetTableValidate(zsetTable *t) {
     return isPtr8(t) ? zsettab8Validate(t8(t)) : zsettab5Validate(t5(t));
+}
+
+void zsetTableSetResizePolicy(int policy) {
+    zsettabResizePolicy = policy;
 }

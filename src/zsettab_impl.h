@@ -657,7 +657,9 @@ static void growIfNeeded(ZT_T *t) {
         return;
     }
     if (isRehashing(t)) return;
-    bool full = (tb->used + 1) * 100 > tableSlots(tb) * FILL_HIGH_PERCENT;
+    if (zsettabResizePolicy == ZSETTAB_RESIZE_FORBID) return;
+    int fill_high = zsettabResizePolicy == ZSETTAB_RESIZE_AVOID ? 95 : FILL_HIGH_PERCENT;
+    bool full = (tb->used + 1) * 100 > tableSlots(tb) * fill_high;
     /* A big stash in a sparse table means many equal hash values; growing would not help. */
     bool stashed = tb->spill && tb->spill->nstash > STASH_SOFT_LIMIT && tb->used * 100 > tableSlots(tb) * 50;
     if (!full && !stashed) return;
@@ -670,6 +672,7 @@ static void growIfNeeded(ZT_T *t) {
 static void shrinkIfNeeded(ZT_T *t) {
     ztable *tb = &t->t[0];
     if (isRehashing(t) || t->pause_shrink > 0 || tb->b == NULL || tb->sc == 0) return;
+    if (zsettabResizePolicy != ZSETTAB_RESIZE_ALLOW) return;
     if (tb->used * 100 >= tableSlots(tb) * FILL_LOW_PERCENT) return;
     int sc = classFor(tb->used);
     if (sc >= tb->sc) return;
@@ -753,6 +756,17 @@ void ZT_NAME(PrefetchHash)(const ZT_T *t, uint64_t hash) {
         const ztable *tb = &t->t[i];
         if (tb->b) valkey_prefetch(&tb->b[homeIndex(tb, hash)]);
     }
+}
+
+static void tableDismiss(ztable *tb) {
+    if (tb->b) zmadvise_dontneed(tb->b, ((size_t)tb->nb + 2) * sizeof(bucket));
+    if (tb->spill) tableDismiss(tb->spill);
+}
+
+/* Fork child: releases the bucket arrays to the OS. The table must not be used afterwards. */
+void ZT_NAME(Dismiss)(ZT_T *t) {
+    tableDismiss(&t->t[0]);
+    tableDismiss(&t->t[1]);
 }
 
 void ZT_NAME(PauseAutoShrink)(ZT_T *t) {
