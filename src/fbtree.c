@@ -165,7 +165,7 @@ static inline void notifyMoved(fbtreeIndex *fbt, rec_t old_item, rec_t new_item)
 }
 
 /* Report the moves of all records of a rebuilt leaf (old block still
- * allocated), one per-record hook call each. */
+ * allocated). Uses the batch hook when set, else the per-record hook. */
 void fbtNotifyMovedBatch(fbtreeIndex *fbt, rec_t *olds, rec_t *news, int n) {
     fbtree_moves[fbtree_move_reason] += n;
     if (fbt->tracked) {
@@ -176,7 +176,9 @@ void fbtNotifyMovedBatch(fbtreeIndex *fbt, rec_t *olds, rec_t *news, int n) {
             }
         }
     }
-    if (fbt->moved) {
+    if (fbt->moved_batch) {
+        fbt->moved_batch(olds, news, n, fbt->moved_ctx);
+    } else if (fbt->moved) {
         for (int i = 0; i < n; i++) fbt->moved(olds[i], news[i], fbt->moved_ctx);
     }
 }
@@ -371,6 +373,7 @@ fbtreeIndex *fbtreeCreate(void) {
     fbt->num_leaves = 0;
     fbt->leaf_bytes = 0;
     fbt->moved = NULL;
+    fbt->moved_batch = NULL;
     fbt->moved_ctx = NULL;
     fbt->tracked = NULL;
     return fbt;
@@ -379,6 +382,10 @@ fbtreeIndex *fbtreeCreate(void) {
 void fbtreeSetMovedCallback(fbtreeIndex *fbt, void (*moved)(const char *old_item, const char *new_item, void *ctx), void *ctx) {
     fbt->moved = moved;
     fbt->moved_ctx = ctx;
+}
+
+void fbtreeSetMovedBatchCallback(fbtreeIndex *fbt, void (*moved_batch)(const char *const *old_items, const char *const *new_items, int n, void *ctx)) {
+    fbt->moved_batch = moved_batch;
 }
 
 /* Internal callback type for items being deleted (fbtreeDeleteFn takes the

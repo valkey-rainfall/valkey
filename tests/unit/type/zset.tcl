@@ -3525,65 +3525,63 @@ start_server {config "minimal.conf" tags {"zset" "external:skip"} overrides {io-
 }
 
 start_server [list overrides [list save ""] tags {"zset needs:debug external:skip"}] {
-    test {ZSET resize test - rehash more empty buckets in shrinking case} {
-        if {[s arch_bits] != 64} {
-            skip "This is only for 64-bit platforms"
+    # btree zsets keep their members in the compact zset table (zset_table.c),
+    # not in the generic hashtable, so the hashtable resize tests are replaced
+    # by these.
+    proc zset_table_stats {key} {
+        set s [r debug htstats-key $key full]
+        if {![regexp {(\d+) entries, (\d+) buckets, (\d+) bytes, rehashing (yes|no)} $s -> n b bytes reh]} {
+            fail "unexpected htstats-key output: $s"
         }
-        r debug hashtable-can-abort-shrink 0
+        return [list $n $b $reh]
+    }
 
-        # We added elements to ensure we would have enough buckets.
-        # There should be 4096 buckets here.
+    proc zset_table_settle {key member} {
+        # Deletes start a shrink when the table is sparse and every operation
+        # does one rehash step (one home bucket) on a table of at most 4096
+        # buckets. Up to 20 rounds of 302 operations finish a 4100 bucket
+        # table; the loop stops once it is done.
+        for {set k 0} {$k < 20} {incr k} {
+            r zadd $key 0 settle-member
+            r zrem $key settle-member
+            for {set i 0} {$i < 300} {incr i} { r zscore $key $member }
+            lassign [zset_table_stats $key] n b reh
+            if {$reh eq "no"} break
+        }
+    }
+
+    test {ZSET table shrinks after a large delete and finishes its rehash} {
         r del myzset
         set elements {}
         for {set i 0} {$i < 20000} {incr i} {
             lappend elements $i $i
         }
         r zadd myzset {*}$elements
-        assert_equal 20000 [r zcard myzset]
-        assert_match "*top-level buckets: 4096\n*" [r debug htstats-key myzset full]
+        lassign [zset_table_stats myzset] n big reh
+        assert_equal 20000 $n
+        assert_morethan $big 1000
 
-        # We deleted all elements except for one so there are a lot of empty buckets.
         r zremrangebyrank myzset 1 -1
         assert_equal 1 [r zcard myzset]
         assert_encoding btree myzset
+        zset_table_settle myzset 0
+        lassign [zset_table_stats myzset] n small reh
+        assert_equal 1 $n
+        assert_equal no $reh
+        assert_lessthan $small [expr {$big / 16}]
 
-        # Since we deleted the elements and only left one element, there is a resize operation.
-        # So ht0 will contain a large number of empty buckets, while ht1 will be a minimal hashtable.
-        set htstats [r debug htstats-key myzset full]
-        if {$::verbose} {
-            puts "After deleting the elements:"
-            puts $htstats
-        }
-        assert_match "*number of entries: 1\n*" $htstats ;# ht0 has 1 entry
-        assert_match "*rehashing index: 0\n*" $htstats   ;# ht0 rehash just started
-        assert_match "*rehashing target*" $htstats       ;# ht1 started rehashing
-        assert_match "*table size: 7\n*" $htstats        ;# ht1 table size is the minimal number
-        assert_match "*number of entries: 0\n*" $htstats ;# ht1 has 0 entry
-
-        # Before, we just rehash one bucket chain regardless of empty or not, so
-        # we were unable to finish the rehash within 2k requests.
-        #
-        # Now, we will rehash one non-empty bucket chain or 10 empty buckets, so
-        # this time we can finish the rehash within 2k requests.
-        #
-        # Otherwise, during rehashing, ht1 will experience a very large number of
-        # hash collisions.
-        for {set i 0} {$i < 2000} {incr i} {
+        # It grows again and every member stays reachable.
+        for {set i 1} {$i < 2000} {incr i} {
             r zadd myzset $i $i
         }
-        if {$::verbose} {
-            puts "After adding the elements:"
-            puts $htstats
+        lassign [zset_table_stats myzset] n b reh
+        assert_equal 2000 $n
+        for {set i 0} {$i < 2000} {incr i} {
+            assert_equal $i [r zscore myzset $i]
         }
-        assert_match "*rehashing index: -1\n*" [r debug htstats-key myzset full] ;# no rehash ongoing
-
-        r debug hashtable-can-abort-shrink 1
     }
 
-    test {ZSET resize test - random sampling finishes a large shrink} {
-        if {[s arch_bits] != 64} {
-            skip "This is only for 64-bit platforms"
-        }
+    test {ZSET table: random sampling during a large shrink returns members} {
         r del myzset
         set elements {}
         for {set i 0} {$i < 20000} {incr i} {
@@ -3591,32 +3589,18 @@ start_server [list overrides [list save ""] tags {"zset needs:debug external:ski
         }
         r zadd myzset {*}$elements
         r zremrangebyrank myzset 6 -1
-        assert_match "*rehashing index: 0\n*" [r debug htstats-key myzset full]
-
-        # Each pick scans all 4096 old buckets, so the picks must rehash as
-        # much as they scan, not one step each.
-        r zrandmember myzset -100
-        assert_match "*rehashing index: -1\n*" [r debug htstats-key myzset full]
+        set res [r zrandmember myzset -100]
+        assert_equal 100 [llength $res]
+        foreach m $res {
+            assert_range $m 0 5
+        }
+        assert_equal {0 1 2 3 4 5} [lsort -integer [r zrandmember myzset 6]]
+        assert_equal {0 1 2 3 4 5} [lsort -integer [r zrandmember myzset 10]]
     }
 
-    test {ZSET resize test - shrink rehashing can be abort if the new hashtable is too full} {
-        if {[s arch_bits] != 64} {
-            skip "This is only for 64-bit platforms"
-        }
-        r debug hashtable-can-abort-shrink 1
-
-        # Because of the randomness of buckets and rehash, we will run multiple tests to verify
-        # that we can cover the main path (it has the great chance).
-        set can_break 0
-        for {set j 1} {$j < 21} {incr j} {
-            if {$::verbose} {
-                puts "shrink rehashing can be abort if the new hashtable is too full test (test begins on the $j-th attempt)"
-            }
-
-            # Use random key (member) names each time so that each attempt will be in a new position.
+    test {ZSET table: add, find and delete across resizes with random members} {
+        for {set j 1} {$j < 4} {incr j} {
             set key [randstring 20 20 alpha]
-
-            # We added elements to ensure we would have enough buckets.
             r del myzset
             set elements {}
             for {set i 0} {$i < 20000} {incr i} {
@@ -3624,129 +3608,79 @@ start_server [list overrides [list save ""] tags {"zset needs:debug external:ski
             }
             r zadd myzset {*}$elements
             assert_equal 20000 [r zcard myzset]
-            assert_match "*top-level buckets: 4096\n*" [r debug htstats-key myzset full]
-
-            # We deleted all elements except for one so there ht0 is quite empty.
+            lassign [zset_table_stats myzset] n b reh
             r zremrangebyrank myzset 1 -1
             assert_equal 1 [r zcard myzset]
-            assert_encoding btree myzset
-
-            # Since we deleted the elements and only left one element, there is a resize operation.
-            # So ht0 will contain a large number of empty buckets, while ht1 will be a minimal hashtable.
-            set htstats [r debug htstats-key myzset full]
-            if {$::verbose} {
-                puts "After deleting the elements:"
-                puts $htstats
-            }
-            assert_match "*number of entries: 1\n*" $htstats ;# ht0 has 1 entry
-            assert_match "*rehashing index: 0\n*" $htstats   ;# ht0 rehash just started
-            assert_match "*rehashing target*" $htstats       ;# ht1 started rehashing
-            assert_match "*table size: 7\n*" $htstats        ;# ht1 table size is the minimal number
-            assert_match "*number of entries: 0\n*" $htstats ;# ht1 has 0 entry
-
-            # Currently ENTRIES_PER_BUCKET is 7 and MAX_FILL_PERCENT_HARD is 500.
-            # And ht0 is 1, we need to add 34 elements to make ht1 reach MAX_FILL_PERCENT_HARD.
-            for {set i 0} {$i < 35} {incr i} {
-                r zadd myzset $i "$key-$i"
-            }
-
-            # There are several possibilities here:
-            # 1: One is that we finish the rehash during the add.
-            # 2. The second is that we finish the rehash after the last add and then trigger a expand.
-            # 3. The last one is the situation we want to test, ht1 reached MAX_FILL_PERCENT_HARD after
-            #    adding 34 new elements.
-            set htstats [r debug htstats-key myzset full]
-            if {$::verbose} {
-                puts "After adding 34 new elements:"
-                puts $htstats
-            }
-            #Hash table 0 stats (main hash table):
-            # table size: 28672
-            # number of entries: 1
-            # rehashing index: 710
-            # top-level buckets: 4096
-            # child buckets: 0
-            # max chain length: 0
-            # avg chain length: 0.000000
-            # chain length distribution:
-            #   0: 4096 (100.00%)
-            #Hash table 1 stats (rehashing target):
-            # table size: 7
-            # number of entries: 34
-            # top-level buckets: 1
-            # child buckets: 5
-            # max chain length: 5
-            # avg chain length: 5.000000
-            # chain length distribution:
-            #   5: 1 (100.00%)
-
-            if {[string match "*number of entries: 34\n*" $htstats]} {
-                assert_match "*number of entries: 1\n*" $htstats  ;# ht0 has 1 entry
-                assert_match "*number of entries: 34\n*" $htstats ;# ht1 has 35 entries
-
-                # Adding a new element to ht1, since we already reach MAX_FILL_PERCENT_HARD, in this add,
-                # we will abort the shrink.
-                r zadd myzset 35 "$key-35"
-
-                # There are several possibilities here:
-                # 1. One is that we finish the rehash during the add and then trigger a new expand.
-                # 2. The last one is the situation we want to test, we abort the shrink and swap
-                #    the tables during the add, and the new element was actually added to ht1, which
-                #    was ht0 before the swap.
-                set htstats [r debug htstats-key myzset full]
-                if {$::verbose} {
-                    puts "After adding 1 new element:"
-                    puts $htstats
-                }
-                #Hash table 0 stats (main hash table):
-                # table size: 7
-                # number of entries: 34
-                # rehashing index: 0
-                # top-level buckets: 1
-                # child buckets: 5
-                # max chain length: 5
-                # avg chain length: 5.000000
-                # chain length distribution:
-                #   5: 1 (100.00%)
-                #Hash table 1 stats (rehashing target):
-                # table size: 28672
-                # number of entries: 2
-                # top-level buckets: 4096
-                # child buckets: 0
-                # max chain length: 0
-                # avg chain length: 0.000000
-                # chain length distribution:
-                #   0: 4096 (100.00%)
-
-                if {[string match "*number of entries: 2\n*" $htstats]} {
-                    assert_match "*table size: 7\n*" $htstats         ;# ht0 table size is 7
-                    assert_match "*number of entries: 34\n*" $htstats ;# ht0 has 34 entries
-                    assert_match "*rehashing index: 0\n*" $htstats    ;# rehash index is back to 0
-                    assert_match "*number of entries: 2\n*" $htstats  ;# ht1 has 2 entries
-
-                    set can_break 1
-                }
-            }
-
-            # Fuzzy test around normal zset commands to make sure we are ok
-            # in all different cases.
-            for {set i 0} {$i < 20000} {incr i} {
+            for {set i 1} {$i < 5000} {incr i} {
                 r zadd myzset $i "$key-$i"
                 assert_equal [r zscore myzset "$key-$i"] $i
                 assert_equal [r zrem myzset "$key-$i"] 1
             }
-
-            if {$::verbose} {
-                puts "shrink rehashing can be abort if the new hashtable is too full test (test ends on the $j-th attempt)"
-            }
-
-            if {$can_break} break
-        } ;# end for
-
-        if {$::verbose} {
-            puts "shrink rehashing can be abort if the new hashtable is too full test total attempts: $j"
+            assert_equal 1 [r zcard myzset]
+            assert_equal 0 [r zscore myzset "$key-0"]
         }
-        assert_equal 1 $can_break
+    }
+
+    # Adds members one at a time until the table reports a rehash. The stats
+    # probe does not step the rehash. Returns the number of members, or 0.
+    proc zset_grow_into_rehash {key from} {
+        for {set i $from} {$i < $from + 5000} {incr i} {
+            r zadd $key $i "member:$i"
+            lassign [zset_table_stats $key] n b reh
+            if {$reh eq "yes"} { return [expr {$i + 1}] }
+        }
+        return 0
+    }
+
+    # A full ZSCAN. Runs 'between' after each call. Returns a dict member -> count.
+    proc zset_scan_counts {key count between} {
+        set seen [dict create]
+        set cursor 0
+        while 1 {
+            set res [r zscan $key $cursor count $count noscores]
+            set cursor [lindex $res 0]
+            foreach m [lindex $res 1] { dict incr seen $m }
+            uplevel 1 $between
+            if {$cursor == 0} break
+        }
+        return $seen
+    }
+
+    test {ZSET table: ZSCAN during a rehash returns every member exactly once} {
+        # With two tables live, the scan emitted the members of the old
+        # table's wide buckets once per overlapping new bucket (2-3 times each).
+        foreach start {300 1000 2000 4000} {
+            r del myzset
+            set elements {}
+            for {set i 0} {$i < $start} {incr i} { lappend elements $i "member:$i" }
+            r zadd myzset {*}$elements
+            set n [zset_grow_into_rehash myzset $start]
+            assert_morethan $n 0
+            assert_encoding btree myzset
+            # The table does not change during the scan.
+            set seen [zset_scan_counts myzset 10 {}]
+            assert_equal $n [dict size $seen]
+            dict for {m c} $seen { assert_equal 1 $c }
+            lassign [zset_table_stats myzset] n2 b reh
+            assert_equal yes $reh
+            # The rehash moves on between the calls (ZSCORE steps it) and
+            # finishes during the scan.
+            set seen [zset_scan_counts myzset 10 {r zscore myzset member:0}]
+            assert_equal $n [dict size $seen]
+            dict for {m c} $seen { assert_equal 1 $c }
+            # Members added during the scan come out at most once; the
+            # members present for the whole scan exactly once.
+            set n [zset_grow_into_rehash myzset $n]
+            assert_morethan $n 0
+            set added $n
+            set seen [zset_scan_counts myzset 10 {
+                r zadd myzset $added "member:$added"
+                incr added
+            }]
+            for {set i 0} {$i < $n} {incr i} { assert_equal 1 [dict get $seen "member:$i"] }
+            dict for {m c} $seen { assert_equal 1 $c }
+            assert_equal $added [r zcard myzset]
+        }
     }
 }
 

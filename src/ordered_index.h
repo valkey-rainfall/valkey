@@ -106,6 +106,12 @@ void orderedIndexItemFree(OrderedIndexItem *item);
  * pointers held across an index mutation are otherwise invalid. */
 typedef void (*OrderedIndexMovedCallback)(const OrderedIndexItem *old_item, const OrderedIndexItem *new_item, void *privdata);
 void orderedIndexSetMovedCallback(OrderedIndex *oi, OrderedIndexMovedCallback moved, void *privdata);
+/* Optional batch form: all records of a rebuilt or relocated leaf in one call
+ * (at most ORDERED_INDEX_MOVE_BATCH_MAX), with the privdata of the moved
+ * callback. */
+#define ORDERED_INDEX_MOVE_BATCH_MAX 128
+typedef void (*OrderedIndexMovedBatchCallback)(const OrderedIndexItem *const *old_items, const OrderedIndexItem *const *new_items, int n, void *privdata);
+void orderedIndexSetMovedBatchCallback(OrderedIndex *oi, OrderedIndexMovedBatchCallback moved_batch);
 /* Fit every leaf to its content (call at the end of a bulk load). */
 void orderedIndexShrinkToFit(OrderedIndex *oi);
 
@@ -260,8 +266,8 @@ OrderedIndex *orderedIndexDefragInternals(OrderedIndex *oi, void *(*defragfn)(vo
 
 /* Incremental defrag scan over rank order, one leaf per call. Relocates the
  * leaf and its items via defragfn; when an item is relocated, callback is
- * invoked to update external refs (NULL: the moved hook is used). Inner
- * nodes are relocated by the call that
+ * invoked to update external refs (NULL: the moved hooks are used, one batch
+ * per leaf). Inner nodes are relocated by the call that
  * visits their leftmost descendant leaf, bounding per-call work to at most
  * tree-depth node relocations. Returns the next cursor, or 0 when complete. */
 unsigned long orderedIndexScanDefrag(OrderedIndex *oi, unsigned long cursor, OrderedIndexDefragCallback callback, void *privdata, void *(*defragfn)(void *));

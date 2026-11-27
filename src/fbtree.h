@@ -44,6 +44,13 @@ fbtreeIndex *fbtreeCreate(void);
  * other tree change and before the old bytes are reused. Not called for the
  * record being inserted. Pass NULL to clear. */
 void fbtreeSetMovedCallback(fbtreeIndex *fbt, void (*moved)(const char *old_item, const char *new_item, void *ctx), void *ctx);
+/* Optional: when a leaf is rebuilt into a new block (grow, shrink, split), all
+ * its records are reported in one call (same ctx as the moved callback) while
+ * the old block is still readable. Without it the moved callback is called
+ * once per record. Pass NULL to clear. A batch holds the records of one leaf,
+ * at most FBTREE_MOVE_BATCH_MAX. */
+#define FBTREE_MOVE_BATCH_MAX 128
+void fbtreeSetMovedBatchCallback(fbtreeIndex *fbt, void (*moved_batch)(const char *const *old_items, const char *const *new_items, int n, void *ctx));
 /* Record moves reported through the moved hooks, by reason (process wide). */
 enum {
     FBTREE_MOVE_OTHER = 0,
@@ -145,7 +152,7 @@ bool fbtreeDebugValidate(fbtreeIndex *fbt, bool verbose, char *errmsg, size_t er
  * Inner nodes are relocated by the call that visits their leftmost
  * descendant leaf. For every record that moved, item_callback is invoked
  * with the old and new handles. With item_callback NULL the moves go to the
- * tree's moved hook instead.
+ * tree's moved hooks instead (one batch per leaf when a batch hook is set).
  * The old block is already freed: callbacks get old handles as values only. */
 unsigned long fbtreeDefragScan(fbtreeIndex *fbt, unsigned long cursor, void (*item_callback)(const char *old_item, const char *new_item, void *ctx), void *ctx, void *(*defragfn)(void *));
 

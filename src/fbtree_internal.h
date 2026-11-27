@@ -123,6 +123,7 @@ typedef struct leafNode {
 } leafNode;
 
 typedef void (*fbtreeMovedFn)(const char *old_item, const char *new_item, void *ctx);
+typedef void (*fbtreeMovedBatchFn)(const char *const *old_items, const char *const *new_items, int n, void *ctx);
 
 struct fbtreeIndex {
     node *root;
@@ -131,12 +132,14 @@ struct fbtreeIndex {
     size_t num_leaves;              /* Leaf nodes currently allocated, maintained at every leaf birth and death */
     size_t leaf_bytes;              /* Sum of the class sizes of all leaves */
     fbtreeMovedFn moved;            /* Called after a record moved (old handle, new handle); may be NULL */
+    fbtreeMovedBatchFn moved_batch; /* Optional: all records of a rebuilt leaf in one call */
     void *moved_ctx;
     const char *tracked; /* Handle kept current across moves (see fbtreeTrack) */
 };
 
 static_assert(offsetof(leafNode, offs) == LEAF_HDR, "leaf header size");
 static_assert(LEAF_HDR + LEAF_MAX_ITEMS * 2 < LEAF_MAX_BYTES, "offset array must fit");
+static_assert(LEAF_MAX_ITEMS <= FBTREE_MOVE_BATCH_MAX, "a moved batch is one leaf");
 static_assert(LEAF_MAX_BYTES <= 65535, "offsets are 16 bit");
 static_assert(NODE_SIZE <= FEATURE_ROW_SIZE, "NODE_SIZE must fit in feature row");
 

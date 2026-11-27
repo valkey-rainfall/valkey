@@ -56,6 +56,7 @@
  * function names. For details, see the script src/modules/gendoc.rb.
  * -------------------------------------------------------------------------- */
 #include "server.h"
+#include "zset_table.h"
 #include "ordered_index.h"
 #include "cluster.h"
 #include "entry.h"
@@ -12372,6 +12373,10 @@ static void moduleScanKeyHashtableCallback(void *privdata, void *entry) {
     if (value) decrRefCount(value);
 }
 
+static void moduleScanKeyZsetCallback(void *privdata, const OrderedIndexItem *item) {
+    moduleScanKeyHashtableCallback(privdata, (void *)item);
+}
+
 /* Scan api that allows a module to scan the elements in a hash, set or sorted set key
  *
  * Callback for scan implementation.
@@ -12429,13 +12434,14 @@ int VM_ScanKey(ValkeyModuleKey *key, ValkeyModuleScanCursor *cursor, ValkeyModul
         return 0;
     }
     hashtable *ht = NULL;
+    zset *scan_zs = NULL;
     robj *o = key->value;
     if (objectGetType(o) == OBJ_SET) {
         if (objectGetEncoding(o) == OBJ_ENCODING_HASHTABLE) ht = objectGetVal(o);
     } else if (objectGetType(o) == OBJ_HASH) {
         if (objectGetEncoding(o) == OBJ_ENCODING_HASHTABLE) ht = objectGetVal(o);
     } else if (objectGetType(o) == OBJ_ZSET) {
-        if (objectGetEncoding(o) == OBJ_ENCODING_BTREE) ht = ((zset *)objectGetVal(o))->ht;
+        if (objectGetEncoding(o) == OBJ_ENCODING_BTREE) scan_zs = objectGetVal(o);
     } else {
         errno = EINVAL;
         return 0;
@@ -12445,7 +12451,14 @@ int VM_ScanKey(ValkeyModuleKey *key, ValkeyModuleScanCursor *cursor, ValkeyModul
         return 0;
     }
     int ret = 1;
-    if (ht) {
+    if (scan_zs) {
+        ScanKeyCBData data = {key, privdata, fn};
+        cursor->cursor = zsetTableScan(scan_zs, cursor->cursor, moduleScanKeyZsetCallback, &data);
+        if (cursor->cursor == 0) {
+            cursor->done = 1;
+            ret = 0;
+        }
+    } else if (ht) {
         ScanKeyCBData data = {key, privdata, fn};
         cursor->cursor = hashtableScan(ht, cursor->cursor, moduleScanKeyHashtableCallback, &data);
         if (cursor->cursor == 0) {
@@ -12537,6 +12550,10 @@ static void moduleScanKeyRawBorrowedHashtableCallback(void *privdata, void *entr
     }
 }
 
+static void moduleScanKeyRawBorrowedZsetCallback(void *privdata, const OrderedIndexItem *item) {
+    moduleScanKeyRawBorrowedHashtableCallback(privdata, (void *)item);
+}
+
 /* Like ValkeyModule_ScanKey, but each element is delivered to the callback as
  * borrowed `(const char *, size_t)` byte ranges instead of allocating a
  * ValkeyModuleString per element. This avoids a per-element allocation on the
@@ -12569,13 +12586,14 @@ int VM_ScanKeyRawBorrowed(ValkeyModuleKey *key, ValkeyModuleScanCursor *cursor, 
         return 0;
     }
     hashtable *ht = NULL;
+    zset *scan_zs = NULL;
     robj *o = key->value;
     if (objectGetType(o) == OBJ_SET) {
         if (objectGetEncoding(o) == OBJ_ENCODING_HASHTABLE) ht = objectGetVal(o);
     } else if (objectGetType(o) == OBJ_HASH) {
         if (objectGetEncoding(o) == OBJ_ENCODING_HASHTABLE) ht = objectGetVal(o);
     } else if (objectGetType(o) == OBJ_ZSET) {
-        if (objectGetEncoding(o) == OBJ_ENCODING_BTREE) ht = ((zset *)objectGetVal(o))->ht;
+        if (objectGetEncoding(o) == OBJ_ENCODING_BTREE) scan_zs = objectGetVal(o);
     } else {
         errno = EINVAL;
         return 0;
@@ -12585,8 +12603,16 @@ int VM_ScanKeyRawBorrowed(ValkeyModuleKey *key, ValkeyModuleScanCursor *cursor, 
         return 0;
     }
     int ret = 1;
-    if (ht) {
-        /* hashtable-encoded set/hash, or btree-encoded zset: incremental. */
+    if (scan_zs) {
+        /* btree-encoded zset: incremental over its compact table. */
+        ScanKeyRawBorrowedCBData data = {key, privdata, fn};
+        cursor->cursor = zsetTableScan(scan_zs, cursor->cursor, moduleScanKeyRawBorrowedZsetCallback, &data);
+        if (cursor->cursor == 0) {
+            cursor->done = 1;
+            ret = 0;
+        }
+    } else if (ht) {
+        /* hashtable-encoded set/hash: incremental. */
         ScanKeyRawBorrowedCBData data = {key, privdata, fn};
         cursor->cursor = hashtableScan(ht, cursor->cursor, moduleScanKeyRawBorrowedHashtableCallback, &data);
         if (cursor->cursor == 0) {

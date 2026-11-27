@@ -21,6 +21,7 @@
 static_assert(sizeof(OrderedIndexIterator) >= sizeof(fbtreeIterator),
               "OrderedIndexIterator must be large enough to hold fbtreeIterator");
 static_assert(ORDERED_INDEX_ITEM_BUF_SIZE >= FBTREE_ITEM_BUF_SIZE, "pop buffer size");
+static_assert(ORDERED_INDEX_MOVE_BATCH_MAX >= FBTREE_MOVE_BATCH_MAX, "moved batch size");
 
 #define SCORE_SIZE 8 /* Normalized score prefix size */
 
@@ -100,6 +101,10 @@ void orderedIndexFree(OrderedIndex *oi) {
 
 void orderedIndexSetMovedCallback(OrderedIndex *oi, OrderedIndexMovedCallback moved, void *privdata) {
     fbtreeSetMovedCallback((fbtreeIndex *)oi, (void (*)(const char *, const char *, void *))moved, privdata);
+}
+
+void orderedIndexSetMovedBatchCallback(OrderedIndex *oi, OrderedIndexMovedBatchCallback moved_batch) {
+    fbtreeSetMovedBatchCallback((fbtreeIndex *)oi, (void (*)(const char *const *, const char *const *, int, void *))moved_batch);
 }
 
 void orderedIndexShrinkToFit(OrderedIndex *oi) {

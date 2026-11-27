@@ -29,6 +29,7 @@
  */
 
 #include "geo.h"
+#include "zset_table.h"
 #include "ordered_index.h"
 #include "geohash_helper.h"
 #include "debugmacro.h"
@@ -843,7 +844,7 @@ void georadiusGeneric(client *c, int srcKeyIndex, int flags) {
             if (maxelelen < elelen) maxelelen = elelen;
             totelelen += elelen;
             znode = orderedIndexInsert(zs->oi, score, gp->member, elelen);
-            serverAssert(hashtableAdd(zs->ht, znode));
+            zsetTableAdd(zs, znode);
             sdsfree(gp->member);
             gp->member = NULL;
         }

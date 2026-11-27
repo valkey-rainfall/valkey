@@ -28,6 +28,7 @@
  */
 
 #include "server.h"
+#include "zset_table.h"
 #include "listpack.h"
 #include "hotkeys.h"
 #include "ordered_index.h"
@@ -1141,6 +1142,10 @@ static void zsetScanReferenceCallback(void *privdata, void *entry) {
     *item = entry;
 }
 
+static void zsetScanItemCallback(void *privdata, const OrderedIndexItem *item) {
+    zsetScanReferenceCallback(privdata, (void *)item);
+}
+
 /* Try to parse a SCAN cursor stored at buffer 'buf':
  * if the cursor is valid, store it as unsigned integer into *cursor and
  * returns C_OK. Otherwise, return C_ERR and send an error to the
@@ -1279,6 +1284,7 @@ void scanGenericCommandWithOptions(client *c, robj *o, unsigned long long cursor
 
     /* Handle the case of kvstore, dict or hashtable. */
     hashtable *ht = NULL;
+    zset *scan_zs = NULL; /* btree zset: scanned through its compact table */
     int use_zset_item_refs = 0;
     /* Free temporary strings from compact encodings. */
     void (*free_callback)(sds) = sdsfree;
@@ -1291,15 +1297,14 @@ void scanGenericCommandWithOptions(client *c, robj *o, unsigned long long cursor
         ht = objectGetVal(o);
         free_callback = NULL;
     } else if (o->type == OBJ_ZSET && o->encoding == OBJ_ENCODING_BTREE) {
-        zset *zs = objectGetVal(o);
-        ht = zs->ht;
+        scan_zs = objectGetVal(o);
         free_callback = NULL;
         use_zset_item_refs = 1;
     }
     vectorInit(&result, SCAN_VECTOR_INITIAL_ALLOC, use_zset_item_refs ? sizeof(OrderedIndexItem *) : sizeof(stringRef));
 
     /* For main hash table scan or scannable data structure. */
-    if (!o || ht) {
+    if (!o || ht || scan_zs) {
         /* We set the max number of iterations to ten times the specified
          * COUNT, so if the hash table is in a pathological state (very
          * sparsely populated) we avoid to block too much time at the cost
@@ -1344,9 +1349,10 @@ void scanGenericCommandWithOptions(client *c, robj *o, unsigned long long cursor
              * If cursor is empty, we should try exploring next non-empty slot. */
             if (o == NULL) {
                 cursor = kvstoreScan(c->db->keys, cursor, slot, final_slot, keysScanCallback, NULL, &data);
+            } else if (scan_zs) {
+                cursor = zsetTableScan(scan_zs, cursor, zsetScanItemCallback, &data);
             } else {
-                cursor = hashtableScan(ht, cursor,
-                                       use_zset_item_refs ? zsetScanReferenceCallback : hashtableScanCallback, &data);
+                cursor = hashtableScan(ht, cursor, hashtableScanCallback, &data);
             }
         } while (cursor && maxiterations-- && data.sampled < opts->count);
     } else if (o->type == OBJ_SET) {

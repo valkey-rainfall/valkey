@@ -30,6 +30,7 @@
 
 #include "hashtable.h"
 #include "server.h"
+#include "zset_table.h"
 #include "ordered_index.h"
 #include "serverassert.h"
 #include "functions.h"
@@ -669,7 +670,7 @@ robj *createZsetObject(void) {
     zset *zs = zmalloc(sizeof(*zs));
     robj *o;
 
-    zs->ht = hashtableCreate(&zsetHashtableType);
+    zs->tab = zsetTableCreate();
     zs->oi = orderedIndexCreate();
     zsetAttachIndexHook(zs);
     o = createObject(OBJ_ZSET, zs);
@@ -728,7 +729,7 @@ void freeZsetObject(robj *o) {
     switch (objectGetEncoding(o)) {
     case OBJ_ENCODING_BTREE:
         zs = objectGetVal(o);
-        hashtableRelease(zs->ht);
+        zsetTableRelease(zs->tab);
         orderedIndexFree(zs->oi);
         zfree(zs);
         break;
@@ -874,7 +875,8 @@ void dismissZsetObject(robj *o, size_t size_hint) {
             orderedIndexDismissMemory(zs->oi);
         }
 
-        dismissHashtable(zs->ht);
+        /* The compact table has no dismiss walk; its buckets are a few large
+         * blocks and stay shared (copy-on-write) with the parent. */
     } else if (objectGetEncoding(o) == OBJ_ENCODING_LISTPACK) {
         dismissMemory(objectGetVal(o), lpBytes((unsigned char *)objectGetVal(o)));
     } else {
@@ -1390,7 +1392,7 @@ size_t objectComputeSize(robj *key, robj *o, size_t sample_size, int dbid) {
             orderedIndexInitIterator(&iter, zs->oi);
             OrderedIndexItem *next;
 
-            asize += sizeof(zset) + orderedIndexEstimateStructureMemory(zs->oi) + hashtableMemUsage(zs->ht);
+            asize += sizeof(zset) + orderedIndexEstimateStructureMemory(zs->oi) + zsetTableMemUsage(zs->tab);
             /* Items are embedded in the index leaves, which the structure
              * estimate already counts. Only long elements kept outside the
              * leaves add bytes; sample those. */
@@ -1398,7 +1400,7 @@ size_t objectComputeSize(robj *key, robj *o, size_t sample_size, int dbid) {
                 elesize += orderedIndexItemExtraMemory(next);
                 samples++;
             }
-            if (samples) asize += (double)elesize / samples * hashtableSize(zs->ht);
+            if (samples) asize += (double)elesize / samples * zsetTableSize(zs->tab);
         } else {
             serverPanic("Unknown sorted set encoding");
         }

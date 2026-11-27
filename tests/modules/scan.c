@@ -103,6 +103,70 @@ int scan_key(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc)
     return VALKEYMODULE_OK;
 }
 
+/* scan.scan_key_mutate <zset key> del|update|add: ScanKey over a sorted set with a
+ * callback that changes the key while the scan runs (the ScanKey contract says
+ * deleting the current element is safe). del: ZsetRem the current member,
+ * except members named "keep*" (an emptied key is deleted by the server, and
+ * deleting the key under the scan is not covered by the contract). update: ZsetAdd the current member with score + 1. add: ZsetAdd a new member
+ * "<member>+" with the same score (grows the table under the scan). Replies with
+ * the number of callbacks. */
+typedef struct {
+    int mode;
+    size_t ncalls;
+    size_t stale; /* del: callbacks for a member that was already gone (a duplicate) */
+} scan_key_mutate_pd;
+
+void scan_key_mutate_callback(ValkeyModuleKey *key, ValkeyModuleString *field, ValkeyModuleString *value, void *privdata) {
+    scan_key_mutate_pd *pd = privdata;
+    pd->ncalls++;
+    if (pd->mode == 0) {
+        size_t flen;
+        const char *f = ValkeyModule_StringPtrLen(field, &flen);
+        if (flen >= 4 && !memcmp(f, "keep", 4)) return;
+        int deleted = 0;
+        ValkeyModule_ZsetRem(key, field, &deleted);
+        if (!deleted) pd->stale++;
+    } else {
+        size_t len;
+        const char *v = ValkeyModule_StringPtrLen(value, &len);
+        double score = strtod(v, NULL);
+        if (pd->mode == 1) {
+            ValkeyModule_ZsetAdd(key, score + 1, field, NULL);
+        } else {
+            size_t flen;
+            const char *f = ValkeyModule_StringPtrLen(field, &flen);
+            ValkeyModuleString *nf = ValkeyModule_CreateStringPrintf(NULL, "%.*s+", (int)flen, f);
+            ValkeyModule_ZsetAdd(key, score, nf, NULL);
+            ValkeyModule_FreeString(NULL, nf);
+        }
+    }
+}
+
+int scan_key_mutate(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    if (argc != 3) {
+        ValkeyModule_WrongArity(ctx);
+        return VALKEYMODULE_OK;
+    }
+    const char *m = ValkeyModule_StringPtrLen(argv[2], NULL);
+    scan_key_mutate_pd pd = {.mode = !strcmp(m, "del") ? 0 : !strcmp(m, "update") ? 1 : 2, .ncalls = 0, .stale = 0};
+    ValkeyModuleKey *key = ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_READ | VALKEYMODULE_WRITE);
+    if (ValkeyModule_KeyType(key) != VALKEYMODULE_KEYTYPE_ZSET) {
+        ValkeyModule_CloseKey(key);
+        ValkeyModule_ReplyWithError(ctx, "not a zset");
+        return VALKEYMODULE_OK;
+    }
+    ValkeyModuleScanCursor *cursor = ValkeyModule_ScanCursorCreate();
+    while (ValkeyModule_ScanKey(key, cursor, scan_key_mutate_callback, &pd));
+    ValkeyModule_ScanCursorDestroy(cursor);
+    ValkeyModule_CloseKey(key);
+    if (pd.stale) {
+        ValkeyModule_ReplyWithErrorFormat(ctx, "ERR %zu callbacks for members that were already deleted", pd.stale);
+    } else {
+        ValkeyModule_ReplyWithLongLong(ctx, pd.ncalls);
+    }
+    return VALKEYMODULE_OK;
+}
+
 typedef struct {
     ValkeyModuleCtx *ctx;
     size_t nreplies;
@@ -166,6 +230,9 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
         return VALKEYMODULE_ERR;
 
     if (ValkeyModule_CreateCommand(ctx, "scan.scan_key_raw", scan_key_raw, "", 0, 0, 0) == VALKEYMODULE_ERR)
+        return VALKEYMODULE_ERR;
+
+    if (ValkeyModule_CreateCommand(ctx, "scan.scan_key_mutate", scan_key_mutate, "write", 1, 1, 1) == VALKEYMODULE_ERR)
         return VALKEYMODULE_ERR;
 
     return VALKEYMODULE_OK;

@@ -49,6 +49,7 @@
  * before the ordered index item is freed. */
 
 #include "server.h"
+#include "zset_table.h"
 #include "ordered_index.h"
 #include "intset.h" /* Compact integer set structure */
 #include "mt19937-64.h"
@@ -718,7 +719,7 @@ robj *zsetTypeCreate(size_t size_hint, size_t val_len_hint) {
 
     robj *zobj = createZsetObject();
     zset *zs = objectGetVal(zobj);
-    hashtableExpand(zs->ht, size_hint);
+    zsetTableExpand(zs, size_hint);
     return zobj;
 }
 
@@ -739,22 +740,14 @@ void zsetConvert(robj *zobj, int encoding) {
 }
 
 /* Items are embedded in the ordered index and move on index changes; the
- * hashtable entry of a moved item follows it here. The replace matches by
- * old pointer, hashes the new item (same element), and never steps a rehash,
- * so a slot pointer from hashtableFindRef stays valid across the call. */
-long long zset_index_moves = 0; /* INFO stats */
+ * table entry of a moved item follows it (zset_table.c: one call per record,
+ * or one per rebuilt leaf). */
 
-static void zsetIndexMovedCallback(const OrderedIndexItem *old_item, const OrderedIndexItem *new_item, void *privdata) {
-    hashtable *ht = privdata;
-    zset_index_moves++;
-    bool replaced = hashtableReplaceReallocatedEntry(ht, old_item, (void *)new_item);
-    serverAssert(replaced);
-}
-
-/* (Re)attach the moved-item hook to the zset's current hashtable. Call after
- * creating the zset and after the hashtable struct is relocated (defrag). */
+/* (Re)attach the moved-item hooks. Call after creating the zset and after the
+ * zset struct is relocated (defrag). */
 void zsetAttachIndexHook(zset *zs) {
-    orderedIndexSetMovedCallback(zs->oi, zsetIndexMovedCallback, zs->ht);
+    orderedIndexSetMovedCallback(zs->oi, zsetTableMoved, zs);
+    orderedIndexSetMovedBatchCallback(zs->oi, zsetTableMovedBatch);
 }
 
 /* Converts a zset to the specified encoding, pre-sizing it for 'cap' elements. */
@@ -774,12 +767,12 @@ void zsetConvertAndExpand(robj *zobj, int encoding, unsigned long cap) {
         if (encoding != OBJ_ENCODING_BTREE) serverPanic("Unknown target encoding");
 
         zs = zmalloc(sizeof(*zs));
-        zs->ht = hashtableCreate(&zsetHashtableType);
+        zs->tab = zsetTableCreate();
         zs->oi = orderedIndexCreate();
         zsetAttachIndexHook(zs);
 
-        /* Presize the dict to avoid rehashing */
-        hashtableExpand(zs->ht, cap);
+        /* Presize the table to avoid rehashing */
+        zsetTableExpand(zs, cap);
 
         eptr = lpSeek(zl, 0);
         if (eptr != NULL) {
@@ -802,7 +795,7 @@ void zsetConvertAndExpand(robj *zobj, int encoding, unsigned long cap) {
             }
 
             node = orderedIndexInsert(zs->oi, score, ele_ptr, ele_len);
-            serverAssert(hashtableAdd(zs->ht, node));
+            zsetTableAdd(zs, node);
             zzlNext(zl, &eptr, &sptr);
         }
         /* Sorted appends fill edge leaves of the largest class: fit them. */
@@ -820,7 +813,8 @@ void zsetConvertAndExpand(robj *zobj, int encoding, unsigned long cap) {
         zs = objectGetVal(zobj);
         /* Detach the hook first: pops may move items, and the table goes away. */
         orderedIndexSetMovedCallback(zs->oi, NULL, NULL);
-        hashtableRelease(zs->ht);
+        orderedIndexSetMovedBatchCallback(zs->oi, NULL);
+        zsetTableRelease(zs->tab);
 
         OrderedIndexItem *node;
         uint64_t popbuf[ORDERED_INDEX_ITEM_BUF_SIZE / sizeof(uint64_t)];
@@ -865,9 +859,8 @@ int zsetScore(robj *zobj, sds member, double *score) {
         if (zzlFind(objectGetVal(zobj), member, score) == NULL) return C_ERR;
     } else if (zobj->encoding == OBJ_ENCODING_BTREE) {
         zset *zs = objectGetVal(zobj);
-        void *entry;
-        if (!hashtableFind(zs->ht, member, &entry)) return C_ERR;
-        OrderedIndexItem *setElement = entry;
+        OrderedIndexItem *setElement = zsetTableFind(zs, member, sdslen(member));
+        if (!setElement) return C_ERR;
         *score = orderedIndexItemGetScore(setElement);
     } else {
         serverPanic("Unknown sorted set encoding");
@@ -992,8 +985,7 @@ int zsetAdd(robj *zobj, double score, sds ele, int in_flags, int *out_flags, dou
     if (zobj->encoding == OBJ_ENCODING_BTREE) {
         zset *zs = objectGetVal(zobj);
 
-        void *entry;
-        OrderedIndexItem *old_node = hashtableFind(zs->ht, ele, &entry) ? entry : NULL;
+        OrderedIndexItem *old_node = zsetTableFind(zs, ele, sdslen(ele));
         if (old_node != NULL) {
             /* NX? Return, same element already exists. */
             if (nx) {
@@ -1022,14 +1014,14 @@ int zsetAdd(robj *zobj, double score, sds ele, int in_flags, int *out_flags, dou
 
             /* Remove and re-insert when score changes. */
             if (score != curscore) {
-                /* The hashtable entry follows the record through the moved hook. */
+                /* The table entry follows the record through the moved hook. */
                 orderedIndexUpdateScore(zs->oi, old_node, score);
                 *out_flags |= ZADD_OUT_UPDATED;
             }
             return 1;
         } else if (!xx) {
             OrderedIndexItem *new_node = orderedIndexInsert(zs->oi, score, ele, sdslen(ele));
-            serverAssert(hashtableAdd(zs->ht, new_node));
+            zsetTableAdd(zs, new_node);
             *out_flags |= ZADD_OUT_ADDED;
             if (newscore) *newscore = score;
             return 1;
@@ -1047,11 +1039,10 @@ int zsetAdd(robj *zobj, double score, sds ele, int in_flags, int *out_flags, dou
  * returning 1 if the element existed and was deleted, 0 otherwise (the
  * element was not there). */
 static int zsetRemoveFromIndex(zset *zs, sds ele) {
-    void *entry;
-    if (!hashtablePop(zs->ht, ele, &entry)) return 0;
-    OrderedIndexItem *node = entry;
+    OrderedIndexItem *node = zsetTableDelete(zs, ele, sdslen(ele));
+    if (!node) return 0;
 
-    /* hashtable only contains pointers to ordered index items. Nothing to free. */
+    /* The table only refers to ordered index items. Nothing to free. */
 
     /* Delete from ordered index. */
     orderedIndexDelete(zs->oi, node);
@@ -1125,9 +1116,8 @@ static long zsetRank(robj *zobj, sds ele, int reverse, double *output_score) {
     } else if (zobj->encoding == OBJ_ENCODING_BTREE) {
         zset *zs = objectGetVal(zobj);
 
-        void *entry;
-        if (!hashtableFind(zs->ht, ele, &entry)) return -1;
-        OrderedIndexItem *node = entry;
+        OrderedIndexItem *node = zsetTableFind(zs, ele, sdslen(ele));
+        if (!node) return -1;
 
         rank = orderedIndexGetIndex(zs->oi, node);
         if (output_score) *output_score = orderedIndexItemGetScore(node);
@@ -1164,7 +1154,7 @@ robj *zsetDup(robj *o) {
         zobj = createZsetObject();
         zs = objectGetVal(o);
         new_zs = objectGetVal(zobj);
-        hashtableExpand(new_zs->ht, hashtableSize(zs->ht));
+        zsetTableExpand(new_zs, zsetTableSize(zs->tab));
         OrderedIndex *oi = zs->oi;
         OrderedIndexItem *ln;
 
@@ -1178,7 +1168,7 @@ robj *zsetDup(robj *o) {
             size_t ele_len;
             orderedIndexItemGetElement(ln, &ele_ptr, &ele_len);
             OrderedIndexItem *znode = orderedIndexInsert(new_zs->oi, orderedIndexItemGetScore(ln), ele_ptr, ele_len);
-            hashtableAdd(new_zs->ht, znode);
+            zsetTableAdd(new_zs, znode);
         }
         orderedIndexShrinkToFit(new_zs->oi);
     } else {
@@ -1208,9 +1198,8 @@ void zsetReplyFromListpackEntry(client *c, listpackEntry *e) {
 static void zsetTypeRandomElement(robj *zsetobj, unsigned long zsetsize, listpackEntry *key, double *score) {
     if (zsetobj->encoding == OBJ_ENCODING_BTREE) {
         zset *zs = objectGetVal(zsetobj);
-        void *entry;
-        hashtableFairRandomEntry(zs->ht, &entry);
-        OrderedIndexItem *node = entry;
+        OrderedIndexItem *node = NULL;
+        serverAssert(zsetTableFairRandom(zs->tab, &node));
         const char *ele_ptr_tmp;
         size_t ele_len_tmp;
         orderedIndexItemGetElement(node, &ele_ptr_tmp, &ele_len_tmp);
@@ -1387,7 +1376,9 @@ void zremCommand(client *c) {
 
     if ((zobj = lookupKeyWriteOrReply(c, key, shared.czero)) == NULL || checkType(c, zobj, OBJ_ZSET)) return;
 
-    if (zobj->encoding == OBJ_ENCODING_BTREE) hashtablePauseAutoShrink(((zset *)objectGetVal(zobj))->ht);
+    /* Pause auto-shrink across the whole delete loop, as base did with the generic hashtable: without
+     * it a shrink rehash starts mid-loop and later deletes re-hash records the loop is about to delete. */
+    if (zobj->encoding == OBJ_ENCODING_BTREE) zsetTablePauseAutoShrink((zset *)objectGetVal(zobj));
     for (j = 2; j < c->argc; j++) {
         if (zsetDel(zobj, objectGetVal(c->argv[j]))) deleted++;
         if (zsetLength(zobj) == 0) {
@@ -1396,7 +1387,7 @@ void zremCommand(client *c) {
             break;
         }
     }
-    if (!keyremoved && zobj->encoding == OBJ_ENCODING_BTREE) hashtableResumeAutoShrink(((zset *)objectGetVal(zobj))->ht);
+    if (!keyremoved && zobj->encoding == OBJ_ENCODING_BTREE) zsetTableResumeAutoShrink((zset *)objectGetVal(zobj));
 
     if (deleted) {
         notifyKeyspaceEvent(NOTIFY_ZSET, "zrem", key, c->db->id);
@@ -1417,10 +1408,8 @@ typedef enum {
 /* Callback for orderedIndexDeleteRangeBy* — removes the item from the hashtable
  * and frees it. The callback receives ownership per the API contract. */
 static void zsetIndexDeleteCallback(const OrderedIndexItem *item, void *privdata) {
-    /* Runs while the item is still valid and before any record moves. The
-     * record handle is the hashtable entry, so it is also the lookup key. */
-    hashtable *ht = privdata;
-    serverAssert(hashtableDelete(ht, item));
+    /* Runs while the item is still valid and before any record moves. */
+    zsetTableDeleteItem((zset *)privdata, item);
 }
 
 /* Implements ZREMRANGEBYRANK, ZREMRANGEBYSCORE, ZREMRANGEBYLEX commands. */
@@ -1489,17 +1478,20 @@ void zremrangeGenericCommand(client *c, zrange_type rangetype) {
         }
     } else if (zobj->encoding == OBJ_ENCODING_BTREE) {
         zset *zs = objectGetVal(zobj);
-        hashtablePauseAutoShrink(zs->ht);
+        /* Pause auto-shrink across the range delete, as base did: a shrink rehash started mid-delete
+         * re-hashes records that this same command is about to remove (S3). */
+        zsetTablePauseAutoShrink(zs);
         switch (rangetype) {
         case ZRANGE_AUTO:
-        case ZRANGE_RANK: deleted = orderedIndexDeleteRangeByIndex(zs->oi, start, end, zsetIndexDeleteCallback, zs->ht); break;
-        case ZRANGE_SCORE: deleted = orderedIndexDeleteRangeByScore(zs->oi, range.min, range.max, range.minex, range.maxex, zsetIndexDeleteCallback, zs->ht); break;
-        case ZRANGE_LEX: deleted = orderedIndexDeleteRangeByLex(zs->oi, lexrange.min, lexrange.max, lexrange.minex, lexrange.maxex, zsetIndexDeleteCallback, zs->ht); break;
+        case ZRANGE_RANK: deleted = orderedIndexDeleteRangeByIndex(zs->oi, start, end, zsetIndexDeleteCallback, zs); break;
+        case ZRANGE_SCORE: deleted = orderedIndexDeleteRangeByScore(zs->oi, range.min, range.max, range.minex, range.maxex, zsetIndexDeleteCallback, zs); break;
+        case ZRANGE_LEX: deleted = orderedIndexDeleteRangeByLex(zs->oi, lexrange.min, lexrange.max, lexrange.minex, lexrange.maxex, zsetIndexDeleteCallback, zs); break;
         }
-        hashtableResumeAutoShrink(zs->ht);
-        if (hashtableSize(zs->ht) == 0) {
+        if (zsetTableSize(zs->tab) == 0) {
             dbDelete(c->db, key);
             keyremoved = 1;
+        } else {
+            zsetTableResumeAutoShrink(zs);
         }
     } else {
         serverPanic("Unknown sorted set encoding");
@@ -1815,9 +1807,8 @@ static int zuiFind(zsetopsrc *op, zsetopval *val, double *score) {
             }
         } else if (op->encoding == OBJ_ENCODING_BTREE) {
             zset *zs = objectGetVal(op->subject);
-            void *entry;
-            if (hashtableFind(zs->ht, val->ele, &entry)) {
-                OrderedIndexItem *node = entry;
+            OrderedIndexItem *node = zsetTableFind(zs, val->ele, sdslen(val->ele));
+            if (node) {
                 *score = orderedIndexItemGetScore(node);
                 return 1;
             } else {
@@ -1927,7 +1918,7 @@ static void zdiffAlgorithm1(zsetopsrc *src, long setnum, zset *dstzset, size_t *
         if (!exists) {
             tmp = zuiNewSdsFromValue(&zval);
             znode = orderedIndexInsert(dstzset->oi, zval.score, tmp, sdslen(tmp));
-            hashtableAdd(dstzset->ht, znode);
+            zsetTableAdd(dstzset, znode);
             if (sdslen(tmp) > *maxelelen) *maxelelen = sdslen(tmp);
             (*totelelen) += sdslen(tmp);
             sdsfree(tmp);
@@ -1969,7 +1960,7 @@ static void zdiffAlgorithm2(zsetopsrc *src, long setnum, zset *dstzset, size_t *
                 tmp = zuiNewSdsFromValue(&zval);
                 znode = orderedIndexInsert(dstzset->oi, zval.score, tmp, sdslen(tmp));
                 sdsfree(tmp);
-                hashtableAdd(dstzset->ht, znode);
+                zsetTableAdd(dstzset, znode);
                 cardinality++;
             } else {
                 tmp = zuiSdsFromValue(&zval);
@@ -2226,7 +2217,7 @@ static void zunionInterDiffGenericCommand(client *c, robj *dstkey, int numkeysIn
                 } else if (j == setnum) {
                     tmp = zuiNewSdsFromValue(&zval);
                     OrderedIndexItem *znode = orderedIndexInsert(dstzset->oi, score, tmp, sdslen(tmp));
-                    hashtableAdd(dstzset->ht, znode);
+                    zsetTableAdd(dstzset, znode);
                     totelelen += sdslen(tmp);
                     if (sdslen(tmp) > maxelelen) maxelelen = sdslen(tmp);
                     sdsfree(tmp);
@@ -2291,14 +2282,14 @@ static void zunionInterDiffGenericCommand(client *c, robj *dstkey, int numkeysIn
          * copies and frees each one) and add the embedded copy to the real
          * table. The temporary table is released without touching its now
          * freed entries. */
-        hashtableExpand(dstzset->ht, hashtableSize(acc));
+        zsetTableExpand(dstzset, hashtableSize(acc));
         hashtableIterator iter;
         hashtableInitIterator(&iter, acc, 0);
 
         void *next;
         while (hashtableNext(&iter, &next)) {
             OrderedIndexItem *node = orderedIndexInsertItem(dstzset->oi, (OrderedIndexItem *)next);
-            serverAssert(hashtableAdd(dstzset->ht, node));
+            zsetTableAdd(dstzset, node);
         }
         hashtableCleanupIterator(&iter);
         hashtableRelease(acc);
@@ -3218,18 +3209,23 @@ void zscoreCommand(client *c) {
 }
 
 #define ZMSCORE_FIND_BATCH_SIZE 16
-static_assert(ZMSCORE_FIND_BATCH_SIZE <= HASHTABLE_FIND_BATCH_MAX_SIZE,
-              "ZMSCORE batch size exceeds hashtable batch lookup limit");
+static_assert(ZMSCORE_FIND_BATCH_SIZE <= ZSET_TABLE_BATCH_MAX,
+              "ZMSCORE batch size exceeds the table batch lookup limit");
 
-static void zmscoreReplyWithHashtable(client *c, hashtable *ht, robj **members, size_t count) {
-    const void *keys[ZMSCORE_FIND_BATCH_SIZE];
-    void *found_entries[ZMSCORE_FIND_BATCH_SIZE];
+static void zmscoreReplyWithTable(client *c, zset *zs, robj **members, size_t count) {
+    const char *eles[ZMSCORE_FIND_BATCH_SIZE];
+    size_t lens[ZMSCORE_FIND_BATCH_SIZE];
+    OrderedIndexItem *found_entries[ZMSCORE_FIND_BATCH_SIZE];
     while (count) {
         size_t batch = count > ZMSCORE_FIND_BATCH_SIZE ? ZMSCORE_FIND_BATCH_SIZE : count;
 
-        for (size_t i = 0; i < batch; i++) keys[i] = objectGetVal(members[i]);
+        for (size_t i = 0; i < batch; i++) {
+            sds member = objectGetVal(members[i]);
+            eles[i] = member;
+            lens[i] = sdslen(member);
+        }
 
-        uint32_t result = hashtableFindBatch(ht, (int)batch, keys, found_entries);
+        uint32_t result = zsetTableFindBatch(zs, (int)batch, eles, lens, found_entries);
 
         for (size_t i = 0; i < batch; i++) {
             if ((result >> i) & 1) {
@@ -3265,7 +3261,7 @@ void zmscoreCommand(client *c) {
     /* Prefer hashtable batch lookup to improve performance. */
     if (zobj->encoding == OBJ_ENCODING_BTREE && count > 1) {
         zset *zs = objectGetVal(zobj);
-        zmscoreReplyWithHashtable(c, zs->ht, c->argv + 2, count);
+        zmscoreReplyWithTable(c, zs, c->argv + 2, count);
         return;
     }
 
@@ -3424,6 +3420,10 @@ void genericZpopCommand(client *c,
     long llen = zsetLength(zobj);
     long rangelen = (count > llen) ? llen : count;
 
+    /* Pause auto-shrink across the pop loop, as base did: a shrink rehash started mid-loop re-hashes
+     * records this command is about to pop (S3). */
+    if (zobj->encoding == OBJ_ENCODING_BTREE) zsetTablePauseAutoShrink((zset *)objectGetVal(zobj));
+
     /* Remove the element. */
     do {
         sds ele = NULL;
@@ -3463,7 +3463,7 @@ void genericZpopCommand(client *c,
              * (the entry IS the embedded item), then pop a copy of it. */
             OrderedIndexItem *top = (where == ZSET_MAX ? orderedIndexGetLast(oi) : orderedIndexGetFirst(oi));
             serverAssertWithInfo(c, zobj, top != NULL);
-            serverAssertWithInfo(c, zobj, hashtableDelete(zs->ht, top));
+            zsetTableDeleteItem(zs, top);
             popped = (where == ZSET_MAX ? orderedIndexPopLast(oi, popbuf) : orderedIndexPopFirst(oi, popbuf));
             serverAssertWithInfo(c, zobj, popped != NULL);
             orderedIndexItemGetElement(popped, &reply_ele, &reply_ele_len);
@@ -3498,6 +3498,8 @@ void genericZpopCommand(client *c,
 
         dbDelete(c->db, key);
         notifyKeyspaceEvent(NOTIFY_GENERIC, "del", key, c->db->id);
+    } else if (zobj->encoding == OBJ_ENCODING_BTREE) {
+        zsetTableResumeAutoShrink((zset *)objectGetVal(zobj));
     }
     signalModifiedKey(c, c->db, key);
 
@@ -3674,9 +3676,8 @@ void zrandmemberWithCountCommand(client *c, long l, int withscores) {
         if (zsetobj->encoding == OBJ_ENCODING_BTREE) {
             zset *zs = objectGetVal(zsetobj);
             while (count--) {
-                void *entry;
-                serverAssert(hashtableFairRandomEntry(zs->ht, &entry));
-                OrderedIndexItem *node = entry;
+                OrderedIndexItem *node = NULL;
+                serverAssert(zsetTableFairRandom(zs->tab, &node));
                 if (withscores && c->resp > 2) addReplyArrayLen(c, 2);
                 const char *ele_ptr_tmp;
                 size_t ele_len_tmp;

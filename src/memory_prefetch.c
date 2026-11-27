@@ -28,7 +28,7 @@ typedef enum {
 typedef struct KeyPrefetchInfo {
     PrefetchState state; /* Current state of the prefetch operation */
     hashtableIncrementalFindState hashtab_state;
-    /* Fields for nested prefetching of inner hashtables (hash/zset) */
+    /* Fields for nested prefetching of inner hashtables (hash) */
     robj *member; /* field/member to look up in the inner table, NULL if none */
     NestedPrefetchPhase nested_phase;
     hashtableIncrementalFindState inner_hashtab_state;
@@ -188,14 +188,11 @@ static void prefetchValueNested(KeyPrefetchInfo *info) {
     switch (info->nested_phase) {
     case NESTED_PREFETCH_INIT: {
         /* The header is warm now, so the inner hashtable pointer can be read. */
+        /* shortcut: the compact member table of a btree zset (zset_table.h)
+         * has no incremental lookup, so only hash fields are prefetched here;
+         * the member of a zset command takes its misses in the command. */
         hashtable *inner_ht = NULL;
-        if (val->encoding == OBJ_ENCODING_HASHTABLE) {
-            inner_ht = objectGetVal(val);
-        } else if (val->type == OBJ_ZSET && val->encoding == OBJ_ENCODING_BTREE) {
-            /* The stored records carry their own header, so a plain sds member
-             * is a valid lookup key for the zset hashtable callbacks. */
-            inner_ht = ((zset *)objectGetVal(val))->ht;
-        }
+        if (val->encoding == OBJ_ENCODING_HASHTABLE) inner_ht = objectGetVal(val);
         if (!inner_ht || hashtableSize(inner_ht) == 0) {
             markKeyAsdone(info);
             return;

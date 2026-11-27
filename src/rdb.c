@@ -34,6 +34,7 @@
 
 #include "hashtable.h"
 #include "server.h"
+#include "zset_table.h"
 #include "ordered_index.h"
 #include "lzf.h" /* LZF compression library */
 #include "zipmap.h"
@@ -2315,11 +2316,26 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int *error, int rd
         o = createZsetObject();
         zs = objectGetVal(o);
 
-        if (!hashtableTryExpand(zs->ht, zsetlen)) {
-            rdbReportCorruptRDB("OOM in hashtableTryExpand %llu", (unsigned long long)zsetlen);
-            decrRefCount(o);
-            return NULL;
+        /* shortcut: the compact table has no try-expand (zsetTableExpand uses zcalloc, which aborts the
+         * process on OOM), so a bogus declared length must not size it from an unrelated number. A valid
+         * zset has at least 2 bytes per element, so the input size bounds the element count:
+         *  - server.loading (file or full-sync load): loading_total_bytes is this input's size.
+         *  - RESTORE: the whole payload is in the rio buffer, so its remaining bytes bound it.
+         * server.loading_total_bytes is only meaningful while server.loading is set (it is not reset
+         * after a load), so a RESTORE must not read it: before this, a crafted RESTORE after a large
+         * file load presized from the stale file size and could abort the server under a memory limit.
+         * Any other case is capped at 1<<20 entries and the table grows on demand. A 100M-member file
+         * load still presizes from its size (a 100M-member load is 45% slower without it). */
+        uint64_t presize_cap;
+        if (server.loading) {
+            presize_cap = server.loading_total_bytes > 0 ? (uint64_t)server.loading_total_bytes / 2 : (1u << 20);
+        } else if (rioCheckType(rdb) == RIO_TYPE_BUFFER) {
+            presize_cap = (uint64_t)(sdslen(rdb->io.buffer.ptr) - rdb->io.buffer.pos) / 2;
+        } else {
+            presize_cap = (1u << 20);
         }
+        if (presize_cap < 1) presize_cap = 1;
+        zsetTableExpand(zs, zsetlen < presize_cap ? zsetlen : presize_cap);
 
         /* Load every single element of the sorted set. */
         while (zsetlen--) {
@@ -2357,9 +2373,7 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int *error, int rd
             if (sdslen(sdsele) > maxelelen) maxelelen = sdslen(sdsele);
             totelelen += sdslen(sdsele);
 
-            /* The record is embedded by the insert, so check for a duplicate
-             * before it. */
-            if (hashtableFind(zs->ht, sdsele, NULL)) {
+            if (zsetTableFind(zs, sdsele, sdslen(sdsele))) {
                 rdbReportCorruptRDB("Duplicate zset fields detected");
                 decrRefCount(o);
                 sdsfree(sdsele);
@@ -2367,10 +2381,13 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int *error, int rd
             }
             znode = orderedIndexInsert(zs->oi, score, sdsele, sdslen(sdsele));
             sdsfree(sdsele);
-            serverAssert(hashtableAdd(zs->ht, znode));
+            zsetTableAdd(zs, znode);
         }
         /* Descending load order fills prepend leaves of the largest class. */
         orderedIndexShrinkToFit(zs->oi);
+        /* A capped presize can leave a rehash running (old + new table in memory until the next commands). The load
+         * is blocking anyway, so finish it here. */
+        if (zsetTableIsRehashing(zs->tab)) zsetTableRehashSteps(zs->tab, 1 << 30);
 
         /* Convert *after* loading, since sorted sets are not stored ordered. */
         if (zsetLength(o) <= server.zset_max_listpack_entries && maxelelen <= server.zset_max_listpack_value &&
@@ -3450,6 +3467,9 @@ void updateLoadingFileName(char *filename) {
 void stopLoading(int success) {
     server.loading = 0;
     server.async_loading = 0;
+    /* Not meaningful once loading is done; leaving it set let a later RESTORE presize a table from a
+     * stale file size. The RESTORE path gates on server.loading, so this is defense in depth. */
+    server.loading_total_bytes = 0;
     blockingOperationEnds();
     rdbFileBeingLoaded = NULL;
 

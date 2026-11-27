@@ -39,6 +39,7 @@
  */
 
 #include "server.h"
+#include "zset_table.h"
 #include "ordered_index.h"
 #include "hashtable.h"
 #include "eval.h"
@@ -241,8 +242,8 @@ robj *activeDefragStringOb(robj *ob) {
 }
 
 /* One defrag step over a btree zset: relocates one leaf (the index reports
- * the moves to the zset's moved hook) and counts the items it passed as
- * scanned. */
+ * the moves to the zset's moved hooks, one batch per leaf) and counts the
+ * items it passed as scanned. */
 static unsigned long defragZsetStep(zset *zs, unsigned long cursor) {
     unsigned long next = orderedIndexScanDefrag(zs->oi, cursor, NULL, NULL, activeDefragAlloc);
     unsigned long end = next ? next : orderedIndexLength(zs->oi);
@@ -440,12 +441,11 @@ static void defragZset(robj *ob) {
     OrderedIndex *newoi = orderedIndexDefragInternals(zs->oi, activeDefragAlloc);
     if (newoi) zs->oi = newoi;
 
-    hashtable *newtable;
-    if ((newtable = hashtableDefragTables(zs->ht, activeDefragAlloc))) zs->ht = newtable;
-    /* The index's moved-item hook holds the table pointer. */
+    zsetTableDefrag(zs, activeDefragAlloc);
+    /* The index's moved-item hooks hold the zset pointer. */
     zsetAttachIndexHook(zs);
 
-    if (hashtableSize(zs->ht) > server.active_defrag_max_scan_fields)
+    if (zsetTableSize(zs->tab) > server.active_defrag_max_scan_fields)
         defragLater(ob);
     else {
         unsigned long cursor = 0;

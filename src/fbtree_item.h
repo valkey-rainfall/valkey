@@ -36,7 +36,7 @@
  *
  * No handle is an sds. Never call sdslen() on a handle.
  *
- * The zset hashtable stores the handle as its entry. */
+ * The member table of a zset (zset_table.h) stores the handle. */
 
 #ifndef FBTREE_ITEM_H
 #define FBTREE_ITEM_H

@@ -12,6 +12,7 @@
 #include "monotonic.h"
 #include "mutexqueue.h"
 #include "server.h"
+#include "zset_table.h"
 
 
 static bool receiveItemsBackFromOneIterator(bgIterator *it);
@@ -742,7 +743,7 @@ static bool pauseRehashing(dbEntry *de) {
     }
     case OBJ_ENCODING_BTREE: { // SORTED SET
         zset *zs = objectGetVal(de);
-        hashtablePauseRehashing(zs->ht);
+        zsetTablePauseRehashing(zs->tab);
         return true;
     }
     case OBJ_ENCODING_PATH_HASH: {
@@ -764,7 +765,7 @@ static void resumeRehashing(dbEntry *de) {
     }
     case OBJ_ENCODING_BTREE: { // SORTED SET
         zset *zs = objectGetVal(de);
-        hashtableResumeRehashing(zs->ht);
+        zsetTableResumeRehashing(zs->tab);
         break;
     }
     case OBJ_ENCODING_PATH_HASH: {
