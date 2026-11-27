@@ -84,6 +84,16 @@ void zsetTablePauseAutoShrink(struct zset *zs);
 void zsetTableResumeAutoShrink(struct zset *zs);
 /* Runs incremental rehash steps; true while a rehash is still running. */
 bool zsetTableRehashSteps(zsetTable *t, int steps);
+/* Server start, after bioInit(): free big retired spill tables in the lazy-free thread, and
+ * register the rehash list for zsetTableIncrementalRehash. */
+void zsetTableInitAsyncFree(void);
+/* serverCron: moves the pending rehash of zset tables forward for at most threshold_us; returns the time spent. */
+uint64_t zsetTableIncrementalRehash(uint64_t threshold_us);
+/* Main thread only, before a zset (or a whole keyspace) is handed to the lazy-free thread: the
+ * table leaves the main-thread-only list of rehashing tables, so the release off the main thread
+ * touches no shared state. */
+void zsetTableUnlistRehash(struct zset *zs);
+void zsetTableUnlistAllRehash(void);
 /* Fork-aware resize policy: 0 allow, 1 avoid (child active), 2 forbid (in a child); see zsettab.h. */
 void zsetTableSetResizePolicy(int policy);
 /* Table entries rewritten because their record moved (process wide, INFO

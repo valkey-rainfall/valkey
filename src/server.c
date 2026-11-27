@@ -1418,6 +1418,18 @@ void databasesCron(void) {
                 if (elapsed_us >= threshold_us) break;
                 rehash_db++;
             }
+            /* zset member tables with a pending rehash use the same time budget, but only while the event loop
+             * was busy for less than 10% of the last tick (light load: the chunk delays few commands, and the
+             * commands alone would take long to finish the rehash). Under load the commands' own steps move the
+             * rehash and a cron chunk would be a stall for the commands queued behind it: probes at 10M members
+             * measured rehash-state p99.9 / max 1.1 / 1.3 ms with unconditional 1 ms chunks, 0.38 / 0.47 ms with
+             * 200 us chunks, and 0.17 / 0.26 ms without the cron steps. Busy time is the event loop duration sum
+             * (active cycles: command processing of clients and of the replication link alike). */
+            static unsigned long long last_el_sum = 0;
+            unsigned long long el_sum = server.duration_stats[EL_DURATION_TYPE_EL].sum;
+            bool light = el_sum - last_el_sum < (unsigned long long)(1000000 / server.hz) / 10;
+            last_el_sum = el_sum;
+            if (light && elapsed_us < threshold_us) zsetTableIncrementalRehash(threshold_us - elapsed_us);
         }
     }
 
@@ -3443,6 +3455,7 @@ void initListeners(void) {
  * see: https://sourceware.org/bugzilla/show_bug.cgi?id=19329 */
 void InitServerLast(void) {
     bioInit();
+    zsetTableInitAsyncFree();
     initIOThreads(1);
     set_jemalloc_bg_thread(server.jemalloc_bg_thread);
 

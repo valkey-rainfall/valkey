@@ -40,6 +40,8 @@
 
 #include <assert.h>
 #include <string.h>
+#include <stdint.h>
+#include <unistd.h>
 
 #if defined(ZSETTAB_FORCE_SCALAR)
 /* test build: portable fragment compare only */
@@ -136,6 +138,7 @@ struct ZT_T {
     int pause_rehash; /* > 0: no incremental rehash steps (a background reader holds entries) */
     int pause_shrink; /* > 0: deletes start no shrink (a command deleting many entries holds it) */
     bool scan_stop;   /* ScanStop was called inside a running Scan: emit nothing more, read no record */
+    void *rehash_node; /* the hook owner's list node for this table while it rehashes, else NULL */
 };
 
 /* ---------- sizes ---------- */
@@ -491,13 +494,27 @@ static void startResize(ZT_T *t, int sc) {
     }
     tableAlloc(&t->t[1], sc);
     t->rehash_idx = 0;
+    if (zsettabRehashStateHook) zsettabRehashStateHook(t, ZT_W, 1);
+}
+
+static void spillFreeJob(void **args) {
+    ztable *sp = args[0];
+    tableFree(sp);
+    zfree(sp);
 }
 
 static void finishRehash(ZT_T *t) {
+    ztable *old = &t->t[0];
+    if (old->spill && zsettabAsyncFreeHook && (size_t)old->spill->nb * sizeof(bucket) >= (1u << 20)) {
+        ztable *sp = old->spill;
+        old->spill = NULL;
+        zsettabAsyncFreeHook(spillFreeJob, sp);
+    }
     tableFree(&t->t[0]);
     t->t[0] = t->t[1];
     tableInit(&t->t[1]);
     t->rehash_idx = -1;
+    if (zsettabRehashStateHook) zsettabRehashStateHook(t, ZT_W, 0);
 }
 
 typedef struct collector {
@@ -549,6 +566,22 @@ static void collectSpillFn(void *p, zt_h handle) {
 /* Takes all entries whose home is bucket rehash_idx out of the old table:
  * the spilled ones (their hash is known) go to cs, the ones of the bucket
  * window (hash not computed yet) to cw. Advances rehash_idx. */
+/* Gives the pages of already emptied old buckets back to the OS, 16 pages at a time, as the rehash cursor moves.
+ * Buckets below rehash_idx are empty and never read again (their homes are served from t[1]). Without this the
+ * whole old table is freed in one call when the rehash ends: that takes about 0.1 ms per MB (about 7 ms at 64 MB,
+ * about 80 ms at 800 MB) and blocks the main thread. Same idea as dismissRehashedBucketsIfNeeded in hashtable.c. */
+static inline void dismissRehashed(ZT_T *t) {
+    static size_t page_size = 0;
+    if (unlikely(page_size == 0)) page_size = (size_t)sysconf(_SC_PAGESIZE);
+    size_t per = page_size / sizeof(bucket) * 16; /* buckets per call: a power of two */
+    size_t idx = (size_t)t->rehash_idx;
+    if (likely(idx & (per - 1))) return;
+    char *start = (char *)(t->t[0].b + idx - per);
+    start = (char *)((uintptr_t)start & ~(uintptr_t)(page_size - 1));
+    if (start < (char *)t->t[0].b) return;
+    zmadvise_dontneed_range(start, 16 * page_size);
+}
+
 static void rehashCollect(ZT_T *t, collector *cs, collector *cw) {
     ztable *o = &t->t[0];
     uint32_t r = (uint32_t)t->rehash_idx;
@@ -598,6 +631,7 @@ static void rehashCollect(ZT_T *t, collector *cs, collector *cw) {
     home->meta = 0;
     o->used -= cw->n - before;
     t->rehash_idx++;
+    dismissRehashed(t);
 }
 
 /* Places the collected entries of one home bucket in the new table: all record
@@ -647,7 +681,11 @@ static inline int stepsFor(const ZT_T *t) {
 }
 
 static inline void rehashOnOp(ZT_T *t) {
-    if (isRehashing(t) && t->pause_rehash == 0) rehashSteps(t, stepsFor(t));
+    if (isRehashing(t) && t->pause_rehash == 0) {
+        rehashSteps(t, stepsFor(t));
+        /* Unlisted while alive (emptyDbAsync of another db): join the list again. */
+        if (isRehashing(t) && t->rehash_node == NULL && zsettabRehashStateHook) zsettabRehashStateHook(t, ZT_W, 1);
+    }
 }
 
 static void growIfNeeded(ZT_T *t) {
@@ -695,6 +733,9 @@ ZT_T *ZT_NAME(Create)(const ZT_TYPE *type, void *ctx) {
 }
 
 void ZT_NAME(Empty)(ZT_T *t) {
+    /* A listed table leaves the hook owner's list (main thread only: a release in the lazy-free
+     * thread is unlisted first, freeObjAsync / emptyDbAsync, so it never gets here with a node). */
+    if (t->rehash_node) zsettabRehashStateHook(t, ZT_W, 0);
     tableFree(&t->t[0]);
     tableFree(&t->t[1]);
     t->rehash_idx = -1;
@@ -810,6 +851,19 @@ bool ZT_NAME(IsRehashing)(const ZT_T *t) {
 
 bool ZT_NAME(RehashSteps)(ZT_T *t, int steps) {
     return rehashSteps(t, steps);
+}
+
+bool ZT_NAME(RehashStepsIfUnpaused)(ZT_T *t, int steps) {
+    if (t->pause_rehash > 0) return false;
+    return rehashSteps(t, steps);
+}
+
+void ZT_NAME(SetRehashNode)(ZT_T *t, void *node) {
+    t->rehash_node = node;
+}
+
+void *ZT_NAME(RehashNode)(const ZT_T *t) {
+    return t->rehash_node;
 }
 
 bool ZT_NAME(Expand)(ZT_T *t, size_t n) {

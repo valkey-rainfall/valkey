@@ -10,7 +10,11 @@
 #include "generated_wrappers.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstring>
+#include <mutex>
+#include <thread>
 #include <map>
 #include <set>
 #include <string>
@@ -679,6 +683,223 @@ TEST_F(ZsetTableTest, Win5HandlesUseNoTagBits) {
     orderedIndexSetMovedBatchCallback(zs->oi, NULL);
     zsetTableRelease(zs->tab);
     orderedIndexFree(zs->oi);
+    zsetTableSetForcePtr8(old);
+}
+
+/* A zset freed by UNLINK (or FLUSHALL ASYNC) is released in the bio
+ * lazy-free thread. A table released mid-rehash removed itself from the
+ * process-wide rehash list there, while the main thread adds tables to the
+ * list (startResize), removes them (finishRehash) and walks it (the cron,
+ * zsetTableIncrementalRehash): the adlist asserted or the server crashed in
+ * listAddNodeTail, and under ThreadSanitizer this test reported the race.
+ * Now the list is main-thread only: freeObjAsync unlists the table
+ * (zsetTableUnlistRehash) before the handoff, and the release off the main
+ * thread finds no node and touches nothing (checked here per table; the hook
+ * asserts the main thread). Clean under ThreadSanitizer. */
+TEST_F(ZsetTableTest, ReleaseInAnotherThreadWhileCronWalksRehashList) {
+    monotonicInit(); /* the cron walk reads the clock */
+    server.main_thread_id = pthread_self();
+    zsetTableInitAsyncFree(); /* installs the rehash list hook, as the server does */
+    int old = zsetTableSetForcePtr8(0);
+    std::mutex mu;
+    std::vector<zset *> handoff;
+    std::atomic<bool> done(false);
+    std::atomic<int> released(0);
+    std::atomic<int> still_listed(0);
+    /* The "bio lazy-free thread": releases the tables it is handed, like freeZsetObject. */
+    std::thread freer([&] {
+        for (;;) {
+            std::vector<zset *> mine;
+            {
+                std::lock_guard<std::mutex> g(mu);
+                mine.swap(handoff);
+            }
+            if (mine.empty()) {
+                if (done.load()) break;
+                std::this_thread::yield();
+                continue;
+            }
+            for (zset *zs : mine) {
+                /* The release off the main thread must find the table unlisted. */
+                if (zsettab5RehashNode((zsettab5 *)zs->tab) != NULL) still_listed++;
+                releaseZset(zs);
+                delete zs;
+                released++;
+            }
+        }
+    });
+    int handed = 0;
+    for (int round = 0; round < 400; round++) {
+        /* 8 tables left mid-rehash (all in the rehash list), handed over for release. */
+        std::vector<zset *> batch;
+        for (int j = 0; j < 8; j++) {
+            zset *zs = new zset;
+            zs->tab = zsetTableCreate();
+            zs->oi = orderedIndexCreate();
+            zsetAttachIndexHook(zs);
+            std::map<std::string, double> ref;
+            int next = 0;
+            fillZset(zs, ref, 0, 100 + 300 * j);
+            ASSERT_TRUE(growIntoRehash(zs, ref, &next, 0));
+            ASSERT_NE(zsettab5RehashNode((zsettab5 *)zs->tab), nullptr);
+            batch.push_back(zs);
+        }
+        /* As freeObjAsync does before bioCreateLazyFreeJob: the table leaves the list on the main thread. */
+        for (zset *zs : batch) {
+            zsetTableUnlistRehash(zs);
+            ASSERT_EQ(zsettab5RehashNode((zsettab5 *)zs->tab), nullptr);
+            ASSERT_TRUE(zsetTableIsRehashing(zs->tab)); /* still mid-rehash, just not listed */
+        }
+        {
+            std::lock_guard<std::mutex> g(mu);
+            handoff.insert(handoff.end(), batch.begin(), batch.end());
+        }
+        handed += (int)batch.size();
+        /* Meanwhile the main thread resizes small tables (list add + remove) and runs the cron walk. */
+        for (int k = 0; k < 20; k++) {
+            zset zsv;
+            zset *zs = &zsv;
+            zs->tab = zsetTableCreate();
+            zs->oi = orderedIndexCreate();
+            zsetAttachIndexHook(zs);
+            std::map<std::string, double> ref;
+            fillZset(zs, ref, 0, 20 + k);
+            zsetTableIncrementalRehash(50);
+            releaseZset(zs);
+        }
+    }
+    done = true;
+    freer.join();
+    ASSERT_EQ(released.load(), handed);
+    ASSERT_EQ(still_listed.load(), 0);
+    zsetTableSetForcePtr8(old);
+}
+
+/* The whole-keyspace handoff (emptyDbAsync): every listed table is
+ * unlisted on the main thread; a table that stays alive (another db) joins the
+ * list again at its next operation and the cron walk finishes it. */
+TEST_F(ZsetTableTest, UnlistAllThenRejoinOnNextOperation) {
+    monotonicInit();
+    server.main_thread_id = pthread_self();
+    zsetTableInitAsyncFree();
+    for (int ptr8 = 0; ptr8 < 2; ptr8++) {
+        int old = zsetTableSetForcePtr8(ptr8);
+        zset zsv;
+        zset *zs = &zsv;
+        zs->tab = zsetTableCreate();
+        zs->oi = orderedIndexCreate();
+        zsetAttachIndexHook(zs);
+        std::map<std::string, double> ref;
+        int next = 0;
+        fillZset(zs, ref, 0, 2000);
+        ASSERT_TRUE(growIntoRehash(zs, ref, &next, 0));
+        zsetTableUnlistAllRehash();
+        ASSERT_TRUE(zsetTableIsRehashing(zs->tab));
+        ASSERT_EQ(zsetTableIncrementalRehash(1u << 30), 0u); /* nothing listed: the walk is a no-op */
+        ASSERT_TRUE(zsetTableIsRehashing(zs->tab));
+        /* The next operation steps the rehash and lists the table again. */
+        std::string m = "rejoin";
+        ASSERT_EQ(zsetTableFind(zs, m.data(), m.size()), nullptr);
+        ASSERT_TRUE(zsetTableIsRehashing(zs->tab));
+        zsetTableIncrementalRehash(1u << 30);
+        ASSERT_FALSE(zsetTableIsRehashing(zs->tab)) << "ptr8 " << ptr8;
+        ASSERT_TRUE(zsetCheck(zs, ref));
+        releaseZset(zs);
+        zsetTableSetForcePtr8(old);
+    }
+}
+
+/* Active defrag reallocates the table struct (zsetTableDefrag) while
+ * the table is in the process-wide rehash list by pointer. Before the fix the
+ * list kept the old pointer: the cron walk stepped the freed struct (use after
+ * free, heap corruption in the server) and the moved table never left the
+ * list, so its rehash was never finished by the cron. Here the walk must
+ * finish the rehash of the moved table. */
+static void *moveBlock(void *p) {
+    size_t sz = zmalloc_usable_size(p);
+    void *n = zmalloc(sz);
+    memcpy(n, p, sz);
+    zfree(p);
+    return n;
+}
+
+TEST_F(ZsetTableTest, DefragMovesTableKeepsRehashListPointer) {
+    monotonicInit();
+    server.main_thread_id = pthread_self();
+    zsetTableInitAsyncFree(); /* installs the rehash list hook, as the server does */
+    for (int ptr8 = 0; ptr8 < 2; ptr8++) {
+        int old = zsetTableSetForcePtr8(ptr8);
+        zset zsv;
+        zset *zs = &zsv;
+        zs->tab = zsetTableCreate();
+        zs->oi = orderedIndexCreate();
+        zsetAttachIndexHook(zs);
+        std::map<std::string, double> ref;
+        int next = 0;
+        fillZset(zs, ref, 0, 2000);
+        ASSERT_TRUE(growIntoRehash(zs, ref, &next, 0));
+        ASSERT_TRUE(zsetTableIsRehashing(zs->tab));
+        /* As defragZset does: the struct and its blocks move, the hooks are re-attached. */
+        zsetTableDefrag(zs, moveBlock);
+        zsetAttachIndexHook(zs);
+        ASSERT_TRUE(zsetTableIsRehashing(zs->tab));
+        /* The cron walk finds the moved table in the list and finishes its rehash. */
+        zsetTableIncrementalRehash(1u << 30);
+        ASSERT_FALSE(zsetTableIsRehashing(zs->tab)) << "ptr8 " << ptr8;
+        ASSERT_TRUE(zsetCheck(zs, ref));
+        fillZset(zs, ref, next, next + 1000);
+        ASSERT_TRUE(zsetCheck(zs, ref));
+        releaseZset(zs);
+        zsetTableSetForcePtr8(old);
+    }
+}
+
+/* Every table that finishes a rehash leaves the process-wide rehash
+ * list. That removal was a linear listSearchKey, so with N tables rehashing at
+ * once (sorted sets that grow in lock step) finishing them cost O(N^2): 100k
+ * sets growing round-robin took 13 s for the round that finished their
+ * rehashes, 0.6 s on base. The table now keeps its node and leaves in O(1).
+ * 60k tables, finished in the reverse order of their registration (the worst
+ * case for the linear search): seconds before the fix, milliseconds after.
+ * The time bound is relative to the time this same test needs to build the
+ * tables (O(N) with a large constant: 17 inserts and a growth per table), so
+ * a slow CI host moves both sides: development host, build 0.35 s, finish
+ * 0.04 s with the O(1) leave and 4.3 s with the linear search. */
+TEST_F(ZsetTableTest, ManyTablesFinishRehashInReverseOrderIsLinear) {
+    monotonicInit();
+    server.main_thread_id = pthread_self();
+    zsetTableInitAsyncFree(); /* installs the rehash list hook, as the server does */
+    int old = zsetTableSetForcePtr8(0);
+    const int N = 60000;
+    std::vector<zset *> sets;
+    auto t_build = std::chrono::steady_clock::now();
+    for (int i = 0; i < N; i++) {
+        zset *zs = new zset;
+        zs->tab = zsetTableCreate();
+        zs->oi = orderedIndexCreate();
+        zsetAttachIndexHook(zs);
+        /* Past the first growth (17 entries at 85% of 2 home buckets): the table is now rehashing. */
+        for (int j = 0; j < 40 && !zsetTableIsRehashing(zs->tab); j++) {
+            std::string m = "m" + std::to_string(j);
+            zsetTableAdd(zs, orderedIndexInsert(zs->oi, (double)j, m.data(), m.size()));
+        }
+        ASSERT_TRUE(zsetTableIsRehashing(zs->tab)) << i;
+        sets.push_back(zs);
+    }
+    auto t0 = std::chrono::steady_clock::now();
+    double build_secs = std::chrono::duration<double>(t0 - t_build).count();
+    for (int i = N - 1; i >= 0; i--) zsetTableRehashSteps(sets[i]->tab, 1 << 20);
+    double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    for (zset *zs : sets) ASSERT_FALSE(zsetTableIsRehashing(zs->tab));
+    printf("build %.2f s, finish %.2f s for %d tables\n", build_secs, secs, N);
+    EXPECT_LT(secs, build_secs + 2.0) << "finishing " << N << " rehashes took " << secs << " s (building them took "
+                                      << build_secs << " s): the leave of the rehash list is not O(1) any more?";
+    /* The list is empty again: the cron walk has nothing to do. */
+    EXPECT_EQ(zsetTableIncrementalRehash(1000), 0u);
+    for (zset *zs : sets) {
+        releaseZset(zs);
+        delete zs;
+    }
     zsetTableSetForcePtr8(old);
 }
 

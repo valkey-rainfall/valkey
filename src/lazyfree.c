@@ -1,4 +1,5 @@
 #include "server.h"
+#include "zset_table.h"
 #include "ordered_index.h"
 #include "bio.h"
 #include "functions.h"
@@ -200,6 +201,8 @@ void freeObjAsync(robj *key, robj *obj, int dbid) {
      * of parts of the server core may call incrRefCount() to protect
      * objects, and then call dbDelete(). */
     if (free_effort > LAZYFREE_THRESHOLD && obj->refcount == 1) {
+        /* The zset member table may be in the main thread's list of rehashing tables. */
+        if (obj->type == OBJ_ZSET && obj->encoding == OBJ_ENCODING_BTREE) zsetTableUnlistRehash(objectGetVal(obj));
         atomic_fetch_add_explicit(&lazyfree_objects, 1, memory_order_relaxed);
         bioCreateLazyFreeJob(lazyfreeFreeObject, 1, obj);
     } else {
@@ -218,6 +221,8 @@ void emptyDbAsync(serverDb *db) {
         flags |= KVSTORE_FREE_EMPTY_HASHTABLES;
     }
     kvstore *oldkeys = db->keys, *oldexpires = db->expires, *oldkeyswithexpires = db->keys_with_volatile_items;
+    /* The zsets of this db may be in the main thread's list of rehashing tables. */
+    zsetTableUnlistAllRehash();
     db->keys = kvstoreCreate(&kvstoreKeysHashtableType, slot_count_bits, flags);
     db->expires = kvstoreCreate(&kvstoreExpiresHashtableType, slot_count_bits, flags);
     db->keys_with_volatile_items = kvstoreCreate(&kvstoreExpiresHashtableType, slot_count_bits, flags);

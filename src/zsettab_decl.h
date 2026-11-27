@@ -39,6 +39,12 @@ int ZT_NAME(ShrinkPaused)(const ZT_T *t);
 void ZT_NAME(RestorePauseState)(ZT_T *t, int rehash, int shrink);
 /* Does up to 'steps' bucket moves of an incremental rehash. Returns true if one is still running. */
 bool ZT_NAME(RehashSteps)(ZT_T *t, int steps);
+/* Like RehashSteps, but does nothing and returns false while the table is paused. */
+bool ZT_NAME(RehashStepsIfUnpaused)(ZT_T *t, int steps);
+/* Opaque slot for the owner of zsettabRehashStateHook: the node of this table in its list of
+ * rehashing tables (NULL when not listed), so the table leaves the list in O(1). */
+void ZT_NAME(SetRehashNode)(ZT_T *t, void *node);
+void *ZT_NAME(RehashNode)(const ZT_T *t);
 /* Makes room for 'n' entries in total without further resizes. */
 bool ZT_NAME(Expand)(ZT_T *t, size_t n);
 

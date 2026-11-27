@@ -3539,8 +3539,9 @@ start_server [list overrides [list save ""] tags {"zset needs:debug external:ski
     proc zset_table_settle {key member} {
         # Deletes start a shrink when the table is sparse and every operation
         # does one rehash step (one home bucket) on a table of at most 4096
-        # buckets. Up to 20 rounds of 302 operations finish a 4100 bucket
-        # table; the loop stops once it is done.
+        # buckets; the cron adds steps only in lightly loaded ticks, which this
+        # command loop makes rare. Up to 20 rounds of 302 operations finish a
+        # 4100 bucket table without the cron; the loop stops once it is done.
         for {set k 0} {$k < 20} {incr k} {
             r zadd $key 0 settle-member
             r zrem $key settle-member
@@ -3723,6 +3724,9 @@ start_server [list overrides [list save ""] tags {"zset needs:debug external:ski
     test {ZSET table: ZSCAN during a rehash returns every member exactly once} {
         # With two tables live, the scan emitted the members of the old
         # table's wide buckets once per overlapping new bucket (2-3 times each).
+        # serverCron finishes pending zset table rehashes ; keep the
+        # rehash alive between the commands of this test.
+        r config set activerehashing no
         foreach start {300 1000 2000 4000} {
             r del myzset
             set elements {}
@@ -3755,6 +3759,7 @@ start_server [list overrides [list save ""] tags {"zset needs:debug external:ski
             dict for {m c} $seen { assert_equal 1 $c }
             assert_equal $added [r zcard myzset]
         }
+        r config set activerehashing yes
     }
 }
 

@@ -45,6 +45,14 @@
 
 #define ZSETTAB_BATCH_MAX 16
 
+/* Optional, set once by the server after the background threads exist. When set, a retired spill table of 1 MB or
+ * more is freed by that thread instead of in the command that ends a rehash: freeing a 28 MB spill table (the spill
+ * of a 100M member set) takes about 4 ms. NULL = free inline (unit tests). */
+extern void (*zsettabAsyncFreeHook)(void (*job)(void **args), void *arg);
+/* Called when a table starts (1) or ends (0) an incremental rehash, so the
+ * server can drive the rest of it from serverCron (zsetTableIncrementalRehash). The table
+ * pointer is the opaque zsettab5/zsettab8 struct; the width is the second argument. */
+extern void (*zsettabRehashStateHook)(void *table, int width, int starting);
 /* Fork-aware resize policy, as hashtable.c's. 0 = allow (grow at FILL_HIGH, shrink
  * at FILL_LOW); 1 = avoid (a fork child is active: grow only when the table is nearly full of its
  * slots, 95%, and never shrink, so the bucket arrays are not rewritten under copy-on-write);

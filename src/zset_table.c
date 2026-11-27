@@ -9,6 +9,7 @@
 #include "server.h"
 #include "zset_table.h"
 #include "zsettab.h"
+#include "bio.h"
 
 #include <assert.h>
 
@@ -495,17 +496,26 @@ bool zsetTableFairRandom(zsetTable *t, OrderedIndexItem **item) {
     return true;
 }
 
+static void zsetTableRehashListMoved(void *old_tagged, void *new_tagged);
+
 void zsetTableDefrag(zset *zs, void *(*defragfn)(void *)) {
+    /* The table struct itself may move: the rehash list refers to it by pointer. */
     if (isPtr8(zs->tab)) {
         zsettab8 *p = t8(zs->tab);
         zsettab8 *np = defragfn(p);
-        if (np) p = np;
+        if (np) {
+            zsetTableRehashListMoved(wrap8(p), wrap8(np));
+            p = np;
+        }
         zsettab8Defrag(p, defragfn);
         zs->tab = wrap8(p);
     } else {
         zsettab5 *p = t5(zs->tab);
         zsettab5 *np = defragfn(p);
-        if (np) p = np;
+        if (np) {
+            zsetTableRehashListMoved(p, np);
+            p = np;
+        }
         zsettab5Defrag(p, defragfn);
         zs->tab = (zsetTable *)p;
     }
@@ -554,6 +564,120 @@ bool zsetTableValidate(zsetTable *t) {
     return isPtr8(t) ? zsettab8Validate(t8(t)) : zsettab5Validate(t5(t));
 }
 
+static void zsetTableAsyncFree(void (*job)(void **args), void *arg) {
+    bioCreateLazyFreeJob(job, 1, arg);
+}
+
+/* Tables with a running incremental rehash are kept in a list and serverCron moves them
+ * forward (zsetTableIncrementalRehash), as databasesCron does for the keyspace, so client
+ * commands do not carry the whole rehash of a big table (4 buckets, about 40 entries, per
+ * command otherwise). A table leaves the list when its rehash ends or it is emptied or
+ * released. The list is a process-wide adlist; each table keeps its own node
+ * (zsettabXSetRehashNode), so joining and leaving are O(1).
+ *
+ * The list belongs to the main thread, like the kvstore's list of rehashing hashtables: no
+ * other thread touches it, and zsetTableRehashState asserts that. A zset freed in the bio
+ * lazy-free thread (UNLINK, FLUSHALL ASYNC, lazyfree-lazy-*) is taken out of the list on the
+ * main thread first: freeObjAsync calls zsetTableUnlistRehash for the object it hands over,
+ * emptyDbAsync calls zsetTableUnlistAllRehash before it hands over the whole keyspace. The
+ * release path (zsettabXEmpty) calls the hook only for a table that still has a node, so a
+ * listed table released off the main thread hits the assert instead of racing. A live table
+ * that was unlisted by emptyDbAsync (it lives in another db) joins again at its next
+ * operation (rehashOnOp) and its rehash is finished by its own operations until then. */
+static list *rehashing_tables = NULL;
+
+static inline void *rehashNodeOf(void *table, int width) {
+    return width == 8 ? zsettab8RehashNode(table) : zsettab5RehashNode(table);
+}
+
+static inline void setRehashNodeOf(void *table, int width, void *node) {
+    if (width == 8)
+        zsettab8SetRehashNode(table, node);
+    else
+        zsettab5SetRehashNode(table, node);
+}
+
+static void zsetTableRehashState(void *table, int width, int starting) {
+    serverAssert(pthread_equal(pthread_self(), server.main_thread_id));
+    if (!rehashing_tables) rehashing_tables = listCreate();
+    void *tagged = width == 8 ? (void *)wrap8(table) : table;
+    if (starting) {
+        serverAssert(rehashNodeOf(table, width) == NULL);
+        listAddNodeTail(rehashing_tables, tagged);
+        setRehashNodeOf(table, width, listLast(rehashing_tables));
+    } else {
+        listNode *ln = rehashNodeOf(table, width);
+        if (ln) {
+            serverAssert(listNodeValue(ln) == tagged);
+            listDelNode(rehashing_tables, ln);
+            setRehashNodeOf(table, width, NULL);
+        }
+    }
+}
+
+/* Main thread, before the zset is handed to the lazy-free thread. */
+void zsetTableUnlistRehash(zset *zs) {
+    if (isPtr8(zs->tab))
+        zsetTableRehashState(t8(zs->tab), 8, 0);
+    else
+        zsetTableRehashState(t5(zs->tab), 5, 0);
+}
+
+/* Main thread, before a whole keyspace is handed to the lazy-free thread: every listed table
+ * leaves the list (the ones that stay alive join again at their next operation). */
+void zsetTableUnlistAllRehash(void) {
+    serverAssert(pthread_equal(pthread_self(), server.main_thread_id));
+    if (!rehashing_tables) return;
+    listNode *ln;
+    while ((ln = listFirst(rehashing_tables)) != NULL) {
+        void *tagged = listNodeValue(ln);
+        if ((uintptr_t)tagged & 1)
+            zsettab8SetRehashNode(t8((zsetTable *)tagged), NULL);
+        else
+            zsettab5SetRehashNode((zsettab5 *)tagged, NULL);
+        listDelNode(rehashing_tables, ln);
+    }
+}
+
+/* Active defrag reallocated a table struct that may be in the list (the old pointer is freed
+ * already; it is only compared, never read). The node follows the struct, or the cron walk
+ * would step the freed struct until the rehash ends. The moved struct carries its node pointer. */
+static void zsetTableRehashListMoved(void *old_tagged, void *new_tagged) {
+    listNode *ln = ((uintptr_t)new_tagged & 1) ? zsettab8RehashNode(t8((zsetTable *)new_tagged)) : zsettab5RehashNode((zsettab5 *)new_tagged);
+    if (ln) {
+        serverAssert(listNodeValue(ln) == old_tagged);
+        listNodeValue(ln) = new_tagged;
+    }
+}
+
+uint64_t zsetTableIncrementalRehash(uint64_t threshold_us) {
+    if (!rehashing_tables || listLength(rehashing_tables) == 0) return 0;
+    monotime timer;
+    elapsedStart(&timer);
+    uint64_t elapsed_us = 0;
+    listNode *ln = listFirst(rehashing_tables);
+    while (ln) {
+        listNode *next = listNextNode(ln);
+        zsetTable *t = listNodeValue(ln);
+        /* 16 home buckets (about 130 entries, about 20 us) per step, then check the clock. A paused table
+         * (a background iteration holds entries) is skipped; it stays in the list. */
+        for (;;) {
+            bool more = isPtr8(t) ? zsettab8RehashStepsIfUnpaused(t8(t), 16) : zsettab5RehashStepsIfUnpaused(t5(t), 16);
+            elapsed_us = elapsedUs(timer);
+            if (!more || elapsed_us >= threshold_us) break;
+        }
+        /* finishRehash removed the node when the rehash ended: do not touch ln afterwards. */
+        if (elapsed_us >= threshold_us) break;
+        ln = next;
+    }
+    return elapsed_us;
+}
+
 void zsetTableSetResizePolicy(int policy) {
     zsettabResizePolicy = policy;
+}
+
+void zsetTableInitAsyncFree(void) {
+    zsettabAsyncFreeHook = zsetTableAsyncFree;
+    zsettabRehashStateHook = zsetTableRehashState;
 }

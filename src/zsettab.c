@@ -8,4 +8,6 @@
  * the table code itself is zsettab_impl.h. */
 #include "zsettab.h"
 
+void (*zsettabAsyncFreeHook)(void (*job)(void **args), void *arg) = NULL;
+void (*zsettabRehashStateHook)(void *table, int width, int starting) = NULL;
 int zsettabResizePolicy = ZSETTAB_RESIZE_ALLOW;
