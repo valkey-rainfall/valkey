@@ -49,6 +49,13 @@ bool zsetTableIsRehashing(const zsetTable *t);
 void zsetTableExpand(struct zset *zs, size_t n);
 /* The record of a member, or NULL. */
 OrderedIndexItem *zsetTableFind(struct zset *zs, const char *ele, size_t len);
+/* Incremental lookup for the key prefetcher (memory_prefetch.c): Init hashes
+ * the member and prefetches its home bucket; every Step prefetches the next
+ * line a lookup would read (an overflow bucket, a candidate record) and
+ * returns true while another step is useful. The command does the real lookup. */
+typedef uint64_t zsetTablePrefetchState[10];
+void zsetTablePrefetchInit(zsetTablePrefetchState *st, struct zset *zs, const char *ele, size_t len);
+bool zsetTablePrefetchStep(zsetTablePrefetchState *st);
 /* Up to ZSET_TABLE_BATCH_MAX lookups with overlapping misses; bit i of the
  * result is set when eles[i] was found (items[i] set). */
 uint32_t zsetTableFindBatch(struct zset *zs, int n, const char *const *eles, const size_t *lens, OrderedIndexItem **items);

@@ -321,6 +321,30 @@ OrderedIndexItem *zsetTableFind(zset *zs, const char *ele, size_t len) {
     return decode5(h);
 }
 
+typedef struct prefetchState {
+    zsettabFindState fs;
+    lookupKey k; /* the key the table callbacks compare against; must outlive the steps */
+    int ptr8;
+} prefetchState;
+static_assert(sizeof(prefetchState) <= sizeof(zsetTablePrefetchState), "zsetTablePrefetchState too small");
+
+void zsetTablePrefetchInit(zsetTablePrefetchState *st, zset *zs, const char *ele, size_t len) {
+    prefetchState *s = (prefetchState *)st;
+    s->k.p = ele;
+    s->k.len = len;
+    s->ptr8 = isPtr8(zs->tab);
+    uint64_t hash = zsetHash(ele, len);
+    if (s->ptr8)
+        zsettab8FindInit(&s->fs, t8(zs->tab), hash, &s->k);
+    else
+        zsettab5FindInit(&s->fs, t5(zs->tab), hash, &s->k);
+}
+
+bool zsetTablePrefetchStep(zsetTablePrefetchState *st) {
+    prefetchState *s = (prefetchState *)st;
+    return s->ptr8 ? zsettab8FindStep(&s->fs) : zsettab5FindStep(&s->fs);
+}
+
 uint32_t zsetTableFindBatch(zset *zs, int n, const char *const *eles, const size_t *lens, OrderedIndexItem **items) {
     serverAssert(n <= ZSET_TABLE_BATCH_MAX);
     lookupKey k[ZSET_TABLE_BATCH_MAX];

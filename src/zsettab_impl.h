@@ -992,6 +992,101 @@ bool ZT_NAME(ReplaceBatch)(ZT_T *t, int n, const uint64_t *hashes, const zt_h *o
 
 /* ---------- batches ---------- */
 
+/* ---------- incremental lookup (key prefetcher) ---------- */
+
+typedef struct findState {
+    ZT_T *t;
+    const void *key;
+    uint64_t hash;
+    const bucket *b; /* bucket prefetched by the previous step */
+    uint64_t m;      /* candidate slots of b still to look at (fragMask bits) */
+    uint8_t phase;   /* FS_* */
+    uint8_t table;   /* 0 or 1 */
+    uint8_t d;       /* b = home + d */
+} findState;
+_Static_assert(sizeof(findState) <= sizeof(zsettabFindState), "zsettabFindState too small");
+enum { FS_DONE = 0, FS_BUCKET = 1, FS_CHECK = 2 };
+
+static const bucket *findHome(ZT_T *t, int table, uint64_t hash) {
+    ztable *tb = &t->t[table];
+    if (tb->b == NULL || tb->used == 0) return NULL;
+    return &tb->b[homeIndex(tb, hash)];
+}
+
+void ZT_NAME(FindInit)(zsettabFindState *st, ZT_T *t, uint64_t hash, const void *key) {
+    findState *s = (findState *)st;
+    s->t = t;
+    s->key = key;
+    s->hash = hash;
+    s->table = 0;
+    s->d = 0;
+    s->m = 0;
+    /* While rehashing, a home below rehash_idx moved to the new table; the rest may be in either. */
+    if (isRehashing(t) && homeIndex(&t->t[0], hash) < (uint64_t)t->rehash_idx) s->table = 1;
+    s->b = findHome(t, s->table, hash);
+    if (s->b == NULL) {
+        s->phase = FS_DONE;
+        return;
+    }
+    valkey_prefetch(s->b);
+    s->phase = FS_BUCKET;
+}
+
+/* Moves s->b to the next bucket to look at: an overflow neighbour of the home
+ * whose flag is set, then the other table's home while rehashing. */
+static bool findNextBucket(findState *s) {
+    const bucket *home = s->b - s->d;
+    while (s->d < 2) {
+        s->d++;
+        if ((s->d == 1 && over1(home)) || (s->d == 2 && over2(home))) {
+            s->b = home + s->d;
+            return true;
+        }
+    }
+    if (s->table == 0 && isRehashing(s->t)) {
+        s->table = 1;
+        s->d = 0;
+        s->b = findHome(s->t, 1, s->hash);
+        return s->b != NULL;
+    }
+    return false;
+}
+
+bool ZT_NAME(FindStep)(zsettabFindState *st) {
+    findState *s = (findState *)st;
+    const ZT_TYPE *type = s->t->type;
+    if (s->phase == FS_DONE) return false;
+    if (s->phase == FS_CHECK) {
+        /* The candidate record is warm: compare, then go on with the rest of the bucket. */
+        int k = __builtin_ctzll(s->m) >> FM_SHIFT;
+        s->m &= s->m - 1;
+        if (type->keyEquals(s->t->ctx, ENT_GET(s->b, k), s->key)) {
+            s->phase = FS_DONE;
+            return false;
+        }
+    } else {
+        s->m = fragMask(s->b, fragOf(s->hash));
+    }
+    for (;;) {
+        while (s->m) {
+            int k = __builtin_ctzll(s->m) >> FM_SHIFT;
+            if (slotCode(s->b, k) == (unsigned)s->d + 1) {
+                if (type->prefetchHandle) type->prefetchHandle(s->t->ctx, ENT_GET(s->b, k));
+                s->phase = FS_CHECK;
+                return true;
+            }
+            s->m &= s->m - 1;
+        }
+        if (!findNextBucket(s)) {
+            s->phase = FS_DONE;
+            return false;
+        }
+        valkey_prefetch(s->b);
+        s->phase = FS_BUCKET;
+        return true;
+    }
+}
+
 uint32_t ZT_NAME(FindBatch)(ZT_T *t, int n, const uint64_t *hashes, const void *const *keys, zt_h *handles) {
     assert(n <= ZSETTAB_BATCH_MAX);
     rehashOnOp(t);

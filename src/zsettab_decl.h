@@ -52,6 +52,14 @@ bool ZT_NAME(Expand)(ZT_T *t, size_t n);
 void ZT_NAME(Add)(ZT_T *t, uint64_t hash, ZT_HANDLE handle);
 /* Looks up a key. */
 bool ZT_NAME(Find)(ZT_T *t, uint64_t hash, const void *key, ZT_HANDLE *handle);
+/* Incremental lookup for the key prefetcher (memory_prefetch.c): every step
+ * prefetches one line (the home bucket, an overflow bucket or a candidate
+ * record) and reads only what the previous step prefetched. Returns true while
+ * another step is useful. The home bucket and its two overflow buckets are
+ * covered in the table(s) that may hold the key; spill and stash entries are
+ * not followed. The result is not reported: the command does the real lookup. */
+void ZT_NAME(FindInit)(zsettabFindState *st, ZT_T *t, uint64_t hash, const void *key);
+bool ZT_NAME(FindStep)(zsettabFindState *st);
 /* Looks up n <= ZSETTAB_BATCH_MAX keys with overlapping cache misses. Sets
  * handles[i] and returns a bit mask of the keys found. */
 uint32_t ZT_NAME(FindBatch)(ZT_T *t, int n, const uint64_t *hashes, const void *const *keys, ZT_HANDLE *handles);

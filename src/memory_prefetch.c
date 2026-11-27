@@ -11,6 +11,7 @@
 #include "memory_prefetch.h"
 #include "server.h"
 #include "io_threads.h"
+#include "zset_table.h"
 
 typedef enum {
     PREFETCH_ENTRY,        /* Initial state, prefetch entries associated with the given key's hash */
@@ -28,10 +29,12 @@ typedef enum {
 typedef struct KeyPrefetchInfo {
     PrefetchState state; /* Current state of the prefetch operation */
     hashtableIncrementalFindState hashtab_state;
-    /* Fields for nested prefetching of inner hashtables (hash) */
-    robj *member; /* field/member to look up in the inner table, NULL if none */
+    /* Fields for nested prefetching of inner hashtables (hash/zset) */
+    robj *member;      /* field/member to look up in the inner table, NULL if none */
+    int inner_is_zset; /* inner table is the member table of a btree zset (inner_zset_state) */
     NestedPrefetchPhase nested_phase;
     hashtableIncrementalFindState inner_hashtab_state;
+    zsetTablePrefetchState inner_zset_state;
 } KeyPrefetchInfo;
 
 /* PrefetchCommandsBatch structure holds the state of the current batch of client commands being processed. */
@@ -131,6 +134,7 @@ static void initBatchInfo(hashtable **tables) {
         }
         info->state = PREFETCH_ENTRY;
         info->member = batch->key_members[i];
+        info->inner_is_zset = 0;
         info->nested_phase = NESTED_PREFETCH_INIT;
         hashtableIncrementalFindInit(&info->hashtab_state, tables[i], batch->keys[i]);
     }
@@ -188,9 +192,21 @@ static void prefetchValueNested(KeyPrefetchInfo *info) {
     switch (info->nested_phase) {
     case NESTED_PREFETCH_INIT: {
         /* The header is warm now, so the inner hashtable pointer can be read. */
-        /* shortcut: the compact member table of a btree zset (zset_table.h)
-         * has no incremental lookup, so only hash fields are prefetched here;
-         * the member of a zset command takes its misses in the command. */
+        if (val->type == OBJ_ZSET && val->encoding == OBJ_ENCODING_BTREE) {
+            /* The member table of a btree zset: its incremental lookup prefetches the
+             * home bucket, then the candidate record (which holds the member and score). */
+            zset *zs = objectGetVal(val);
+            if (zsetTableSize(zs->tab) == 0) {
+                markKeyAsdone(info);
+                return;
+            }
+            sds member = objectGetVal(info->member);
+            zsetTablePrefetchInit(&info->inner_zset_state, zs, member, sdslen(member));
+            info->inner_is_zset = 1;
+            info->nested_phase = NESTED_PREFETCH_STEP;
+            moveToNextKey();
+            return;
+        }
         hashtable *inner_ht = NULL;
         if (val->encoding == OBJ_ENCODING_HASHTABLE) inner_ht = objectGetVal(val);
         if (!inner_ht || hashtableSize(inner_ht) == 0) {
@@ -204,7 +220,8 @@ static void prefetchValueNested(KeyPrefetchInfo *info) {
     }
 
     case NESTED_PREFETCH_STEP: {
-        int more = hashtableIncrementalFindStep(&info->inner_hashtab_state);
+        int more = info->inner_is_zset ? zsetTablePrefetchStep(&info->inner_zset_state)
+                                       : hashtableIncrementalFindStep(&info->inner_hashtab_state);
         if (more) {
             moveToNextKey();
             return;

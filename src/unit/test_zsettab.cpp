@@ -427,6 +427,30 @@ TEST_F(ZsetTabTest, find_batch) {
     }
 }
 
+/* The incremental lookup of the key prefetcher: every step prefetches one line
+ * and returns true while another is useful; it ends within a bounded number of
+ * steps (home + 2 overflow buckets per table, one step per candidate record)
+ * for present and absent keys, with and without a rehash running, and leaves
+ * the table unchanged (the real lookups after it still find every key). */
+TEST_F(ZsetTabTest, incremental_find_terminates) {
+    for (uint64_t i = 0; i < 50000; i++) addKey(i * 2);
+    Rng rng(11);
+    for (int round = 0; round < 4000; round++) {
+        if (round == 2000) zsettab8Expand(t, 200000); /* the rest during a rehash */
+        uint64_t key = rng() % 120000;
+        zsettabFindState st;
+        zsettab8FindInit(&st, t, store.hashKey(key), &key);
+        int steps = 0;
+        while (zsettab8FindStep(&st)) {
+            steps++;
+            ASSERT_LE(steps, 2 * (3 + 3 * 6)) << key; /* buckets plus candidates, both tables */
+        }
+        ASSERT_FALSE(zsettab8FindStep(&st));
+    }
+    for (uint64_t i = 0; i < 50000; i++) ASSERT_TRUE(find(i * 2));
+    ASSERT_TRUE(zsettab8Validate(t));
+}
+
 TEST_F(ZsetTabTest, delete_batch) {
     const int N = 60000;
     for (int i = 0; i < N; i++) addKey(i);

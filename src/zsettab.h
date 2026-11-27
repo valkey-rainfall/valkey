@@ -45,6 +45,9 @@
 
 #define ZSETTAB_BATCH_MAX 16
 
+/* Opaque state of an incremental lookup (zsettabXFindInit / FindStep), for the key prefetcher. */
+typedef uint64_t zsettabFindState[6];
+
 /* Optional, set once by the server after the background threads exist. When set, a retired spill table of 1 MB or
  * more is freed by that thread instead of in the command that ends a rehash: freeing a 28 MB spill table (the spill
  * of a 100M member set) takes about 4 ms. NULL = free inline (unit tests). */

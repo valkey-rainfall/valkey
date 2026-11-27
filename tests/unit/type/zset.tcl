@@ -3498,6 +3498,36 @@ start_server {config "minimal.conf" tags {"zset" "external:skip"} overrides {io-
         $rd close
     }
 
+    test "Zset nested prefetch - misses, many keys and a rehashing table" {
+        # The prefetcher walks the member table (home bucket, overflow buckets,
+        # candidate records, both tables while a rehash runs) for the member of
+        # every pipelined command; the command then does the real lookup.
+        r config set activerehashing no
+        for {set k 0} {$k < 20} {incr k} {
+            set args {}
+            for {set i 0} {$i < 300} {incr i} { lappend args $i "m:$k:$i" }
+            r zadd pz:$k {*}$args
+        }
+        assert_encoding btree pz:0
+        set rd [valkey_deferring_client]
+        for {set round 0} {$round < 3} {incr round} {
+            for {set k 0} {$k < 20} {incr k} {
+                $rd zscore pz:$k "m:$k:[expr {$k * 7 + $round}]"
+                $rd zscore pz:$k "missing:$k:$round"
+                $rd zadd pz:$k [expr {1000 + $round}] "new:$k:$round"
+            }
+            $rd flush
+            for {set k 0} {$k < 20} {incr k} {
+                assert_equal [expr {$k * 7 + $round}] [$rd read]
+                assert_equal {} [$rd read]
+                assert_equal 1 [$rd read]
+            }
+        }
+        $rd close
+        r config set activerehashing yes
+        for {set k 0} {$k < 20} {incr k} { r del pz:$k }
+    }
+
     test "Zset nested prefetch - short members are looked up safely" {
         # Members shorter than the 8 byte score prefix: the lookup key is a plain
         # sds and the stored records carry their own header, so neither side
