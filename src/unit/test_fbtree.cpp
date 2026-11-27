@@ -7047,3 +7047,175 @@ TEST_F(FbtreeTest, ReplaceKeyReportsOldToNew) {
     fbtTokForgetAll(t);
     fbtreeFree(t);
 }
+
+/* The in-place score update path (leafReplaceInPlace, used by UpdateScore): a
+ * key replace whose new key keeps its record size and sorts into the same leaf
+ * between the same neighbours overwrites the record and reorders the leaf
+ * offsets, with no record move and no moved-callback call. When the new key
+ * leaves the leaf or changes the record size, the general insert/delete path
+ * runs instead and the moved callback fires. An exponential average of the
+ * recent success rate gates the attempt, probing every 16th update while the
+ * rate is low. These tests exercise all three: taken, not taken, and the
+ * filter. The moved callback fires only on the general path, so "no callback
+ * during this replace" means the in-place path was taken. */
+
+/* 13-byte key "KEY" + 10 digits. For v < 100000 the first 8 bytes are constant
+ * ("KEY00000"), so the record score field and size are the same for every such
+ * key; a larger v changes the first 8 bytes and so the record size. */
+static std::string rkKey(long v) {
+    char b[16];
+    snprintf(b, sizeof(b), "KEY%010ld", v);
+    return std::string(b, 13);
+}
+
+static int g_ip_moves = 0;
+static void ipMovedHook(const char *, const char *, void *) { g_ip_moves++; }
+
+TEST_F(FbtreeTest, InPlaceScoreUpdateStaysInLeaf) {
+    fbtreeIndex *t = fbtreeCreate();
+    for (long v = 0; v < 100000; v += 100) {
+        std::string k = rkKey(v);
+        fbtreeInsert(t, sdsnewlen(k.data(), k.size()));
+    }
+    ASSERT_GT(t->num_leaves, (size_t)1);
+    fbtreeSetMovedCallback(t, ipMovedHook, nullptr);
+    std::string k0 = rkKey(50050); /* interior of a dense leaf, between 50000 and 50100 */
+    fbtreeItem h = fbtreeInsertKey(t, k0.data(), k0.size());
+    unsigned long before = fbtreeLength(t);
+    for (long v = 50051; v <= 50060; v++) { /* each +1 stays below the next key (50100) */
+        std::string nk = rkKey(v);
+        g_ip_moves = 0;
+        fbtreeItem prev = h;
+        h = fbtreeReplaceKey(t, h, nk.data(), nk.size());
+        EXPECT_EQ(g_ip_moves, 0) << "update to " << v << " should be in place (no record move)";
+        EXPECT_EQ((const void *)h, (const void *)prev) << "an in-place update keeps the handle";
+        size_t hl;
+        const char *hk = fbtreeItemGetKey(h, &hl);
+        ASSERT_EQ(std::string(hk, hl), nk);
+        ASSERT_EQ(fbtreeLength(t), before);
+        ASSERT_TRUE(fbtreeDebugValidate(t, false, NULL, 0));
+    }
+    EXPECT_GE((long)t->inplace_rate, 64) << "a run of in-place updates keeps the success rate high";
+    fbtreeSetMovedCallback(t, fbtTokMoved, fbtMap(t));
+    fbtTokForgetAll(t);
+    fbtreeFree(t);
+}
+
+TEST_F(FbtreeTest, ScoreUpdateMovesWhenNewKeyLeavesLeaf) {
+    fbtreeIndex *t = fbtreeCreate();
+    for (long v = 0; v < 100000; v += 100) {
+        std::string k = rkKey(v);
+        fbtreeInsert(t, sdsnewlen(k.data(), k.size()));
+    }
+    fbtreeSetMovedCallback(t, ipMovedHook, nullptr);
+    std::string k0 = rkKey(50050);
+    fbtreeItem h = fbtreeInsertKey(t, k0.data(), k0.size());
+    unsigned long before = fbtreeLength(t);
+
+    /* Same record size (v < 100000) but a key that sorts past the last key, so
+     * it lands in a different leaf: the in-place path declines, the general
+     * path moves the record and the callback fires. */
+    std::string nk = rkKey(99950);
+    g_ip_moves = 0;
+    fbtreeItem r = fbtreeReplaceKey(t, h, nk.data(), nk.size());
+    EXPECT_GT(g_ip_moves, 0) << "a cross-leaf update must take the general path";
+    EXPECT_NE((const void *)r, (const void *)h) << "the general path returns a new handle";
+    {
+        size_t hl;
+        const char *hk = fbtreeItemGetKey(r, &hl);
+        ASSERT_EQ(std::string(hk, hl), nk);
+    }
+    ASSERT_EQ(fbtreeLength(t), before);
+    ASSERT_TRUE(fbtreeDebugValidate(t, false, NULL, 0));
+
+    /* A key whose record size differs (v >= 100000 changes the first 8 bytes,
+     * so the compact score field and the record size change): the in-place
+     * path declines on the size check. */
+    std::string nk2 = rkKey(150000);
+    ASSERT_EQ(nk2.size(), nk.size()); /* same byte length, different record size */
+    g_ip_moves = 0;
+    fbtreeItem r2 = fbtreeReplaceKey(t, r, nk2.data(), nk2.size());
+    EXPECT_GT(g_ip_moves, 0) << "a record-size change must take the general path";
+    {
+        size_t hl;
+        const char *hk = fbtreeItemGetKey(r2, &hl);
+        ASSERT_EQ(std::string(hk, hl), nk2);
+    }
+    ASSERT_EQ(fbtreeLength(t), before);
+    ASSERT_TRUE(fbtreeDebugValidate(t, false, NULL, 0));
+
+    fbtreeSetMovedCallback(t, fbtTokMoved, fbtMap(t));
+    fbtTokForgetAll(t);
+    fbtreeFree(t);
+}
+
+TEST_F(FbtreeTest, InPlaceAdaptiveFilterSkipsThenRecovers) {
+    fbtreeIndex *t = fbtreeCreate();
+    for (long v = 0; v < 100000; v += 100) {
+        std::string k = rkKey(v);
+        fbtreeInsert(t, sdsnewlen(k.data(), k.size()));
+    }
+    fbtreeSetMovedCallback(t, ipMovedHook, nullptr);
+    std::string ks = rkKey(50050);
+    fbtreeItem h = fbtreeInsertKey(t, ks.data(), ks.size());
+
+    /* Phase A: cross-leaf updates never take the in-place path, so each one
+     * drives the success rate down. Toggle between a low and a high key, both
+     * of the same record size. */
+    bool use_lo = true;
+    for (int i = 0; i < 400; i++) {
+        std::string nk = rkKey(use_lo ? 50 : 99850);
+        use_lo = !use_lo;
+        h = fbtreeReplaceKey(t, h, nk.data(), nk.size());
+    }
+    ASSERT_LT((long)t->inplace_rate, 64) << "cross-leaf updates should pull the rate below the probe threshold";
+
+    /* Put the tracked member back into a dense interior gap for local updates. */
+    {
+        std::string nk = rkKey(50050);
+        h = fbtreeReplaceKey(t, h, nk.data(), nk.size());
+    }
+    ASSERT_LT((long)t->inplace_rate, 64);
+
+    /* With the rate low the filter attempts the in-place path only every 16th
+     * update; the first attempt is the step j with ((probe + j) & 15) == 0. */
+    unsigned p = t->inplace_probe;
+    int j = 0;
+    for (int s = 1; s <= 16; s++) {
+        if (((p + (unsigned)s) & 15u) == 0u) { j = s; break; }
+    }
+    ASSERT_GE(j, 1);
+
+    /* Phase B: local +1 updates. The steps before j are gated (the filter does
+     * not even try, so they take the general path and the callback fires). The
+     * first taken in-place update happens on a probe multiple; after it the
+     * rate recovers above the threshold and every later local update is in
+     * place. */
+    std::vector<int> moved;
+    int first_taken = -1;
+    long v = 50051;
+    for (int s = 1; s <= j + 34 && v < 50095; s++, v++) {
+        std::string nk = rkKey(v);
+        g_ip_moves = 0;
+        h = fbtreeReplaceKey(t, h, nk.data(), nk.size());
+        bool mv = g_ip_moves > 0;
+        moved.push_back(mv ? 1 : 0);
+        if (!mv && first_taken < 0) first_taken = s;
+        ASSERT_TRUE(fbtreeDebugValidate(t, false, NULL, 0));
+    }
+    /* Deterministic: a step below the first probe never tries the in-place
+     * path, so it takes the general path and the callback fires. */
+    for (int s = 1; s < j; s++) {
+        EXPECT_EQ(moved[s - 1], 1) << "step " << s << " is below the probe, so it is gated into the general path";
+    }
+    /* The first in-place update cannot happen before the first probe, and it
+     * lands on a probe multiple. One success restores the rate above the
+     * threshold (the recovery the filter exists for). */
+    ASSERT_GE(first_taken, j) << "no in-place update should happen before the first probe";
+    EXPECT_EQ(((p + (unsigned)first_taken) & 15u), 0u) << "the first in-place update lands on a probe multiple";
+    EXPECT_GE((long)t->inplace_rate, 64) << "one in-place success restores the rate above the threshold";
+
+    fbtreeSetMovedCallback(t, fbtTokMoved, fbtMap(t));
+    fbtTokForgetAll(t);
+    fbtreeFree(t);
+}

@@ -376,6 +376,8 @@ fbtreeIndex *fbtreeCreate(void) {
     fbt->moved_batch = NULL;
     fbt->moved_ctx = NULL;
     fbt->tracked = NULL;
+    fbt->inplace_rate = 128; /* start by trying */
+    fbt->inplace_probe = 0;
     return fbt;
 }
 
@@ -1376,7 +1378,78 @@ bool fbtreeDelete(fbtreeIndex *fbt, fbtreeItem item_) {
     return true;
 }
 
+/* In-place replace: a key replace whose new key sorts into the same leaf,
+ * between the same neighbours' bounds, and whose record keeps its size is done
+ * in place: the record bytes are overwritten and the leaf's offset array is
+ * reordered. No record moves, no table rewrite, one tree descent. */
+
+/* The leaf that holds `old` (found by its key). */
+static leafNode *leafOfRecord(fbtreeIndex *fbt, rec_t old) {
+    char kb[FBTREE_ITEM_KEYBUF];
+    fbKey k = recKeyB(old, kb);
+    node *n = fbt->root;
+    while (!n->is_leaf) {
+        innerNode *inner = (innerNode *)n;
+        int i = findChildIndex(inner, k);
+        if (i == inner->header.num_items) i--;
+        n = innerChildren(inner)[i];
+    }
+    return (leafNode *)n;
+}
+
+/* Filter before the in-place attempt (its descent is wasted when the new key
+ * lands in another leaf): an exponential average of the recent success rate
+ * (1/256 units, weight 1/8) decides; below 25% only every 16th update tries,
+ * so a workload that becomes local again is noticed. No memory is read. */
+static bool replaceLooksLocal(fbtreeIndex *fbt) {
+    if (fbt->inplace_rate >= 64) return true;
+    return (++fbt->inplace_probe & 15) == 0;
+}
+static inline void replaceNote(fbtreeIndex *fbt, bool ok) {
+    if (ok)
+        fbt->inplace_rate += (256 - fbt->inplace_rate) >> 3;
+    else
+        fbt->inplace_rate -= fbt->inplace_rate >> 3;
+}
+
+/* In-place replace; false when the conditions do not hold (nothing changed). */
+static bool leafReplaceInPlace(fbtreeIndex *fbt, rec_t old, const newKey *nk) {
+    if (nk->esc || nk->recsz != fbtreeItemRecordSize(old)) return false;
+    if (!fbt->root) return false;
+    leafNode *leaf = leafOfRecord(fbt, old);
+    int n = leaf->header.num_items;
+    int idx = leafIndexOfItem(leaf, old);
+    if (idx < 0 || n < 3 || idx == n - 1) return false; /* the high key is an anchor: keep that path */
+    /* The new key must stay strictly inside the keys of the other records: the
+     * leaf's high key stays, and the key stays above the previous leaf's. */
+    rec_t lo = leafItemAt(leaf, idx == 0 ? 1 : 0), hi = leafItemAt(leaf, n - 1);
+    if (recCmpKey(lo, nk->k) >= 0 || recCmpKey(hi, nk->k) <= 0) return false;
+    /* New position among the other records. */
+    uint16_t off = leaf->offs[idx];
+    memmove(&leaf->offs[idx], &leaf->offs[idx + 1], (size_t)(n - 1 - idx) * sizeof(uint16_t));
+    leaf->header.num_items = (uint8_t)(n - 1);
+    int j = leafNodeBinarySearch(leaf, nk->k);
+    memmove(&leaf->offs[j + 1], &leaf->offs[j], (size_t)(n - 1 - j) * sizeof(uint16_t));
+    leaf->offs[j] = off;
+    leaf->header.num_items = (uint8_t)n;
+    /* Same header and member, new score field: overwrite the record. */
+    memcpy((char *)old - fbtreeItemHdr(old), nk->rec, nk->recsz);
+    return true;
+}
+
 fbtreeItem fbtreeReplaceKey(fbtreeIndex *fbt, fbtreeItem old, const char *key, size_t len) {
+    if (len <= FBTREE_EMBED_MAX_KEY && fbt->num_leaves > 1 && replaceLooksLocal(fbt)) {
+        newKey nk;
+        nk.k = (fbKey){key, len};
+        nk.esc = NULL;
+        nk.recsz = fbtreeItemEncodeRec(nk.rec, key, len, NULL, 1);
+        bool ok = leafReplaceInPlace(fbt, REC(old), &nk);
+        replaceNote(fbt, ok);
+        if (ok) {
+            fbtree_moves[FBTREE_MOVE_REPLACE]++;
+            return old;
+        }
+    }
     /* Insert first while `old` stays valid (tracked across moves), point the
      * companion entry at the new record (same member, so same hash), then
      * delete old while tracking the new record. No table entry is stale at

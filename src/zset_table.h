@@ -54,6 +54,9 @@ OrderedIndexItem *zsetTableFind(struct zset *zs, const char *ele, size_t len);
 uint32_t zsetTableFindBatch(struct zset *zs, int n, const char *const *eles, const size_t *lens, OrderedIndexItem **items);
 /* Adds the record of a member that is not in the table. */
 void zsetTableAdd(struct zset *zs, const OrderedIndexItem *item);
+/* Find that also returns the member hash, and Add with a hash from zsetTableFindHash of the same member. */
+OrderedIndexItem *zsetTableFindHash(struct zset *zs, const char *ele, size_t len, uint64_t *hash_out);
+void zsetTableAddHashed(struct zset *zs, const OrderedIndexItem *item, uint64_t hash);
 /* Deletes a member's entry and returns its record, or NULL if absent. */
 OrderedIndexItem *zsetTableDelete(struct zset *zs, const char *ele, size_t len);
 /* Deletes the entry of a record that is still readable. */

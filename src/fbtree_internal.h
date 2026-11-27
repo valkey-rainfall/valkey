@@ -135,6 +135,8 @@ struct fbtreeIndex {
     fbtreeMovedBatchFn moved_batch; /* Optional: all records of a rebuilt leaf in one call */
     void *moved_ctx;
     const char *tracked; /* Handle kept current across moves (see fbtreeTrack) */
+    uint16_t inplace_rate;  /* recent success rate of in-place key replaces, 1/256 units */
+    uint16_t inplace_probe; /* attempts counter while the rate is low */
 };
 
 static_assert(offsetof(leafNode, offs) == LEAF_HDR, "leaf header size");

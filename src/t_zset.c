@@ -986,7 +986,8 @@ int zsetAdd(robj *zobj, double score, sds ele, int in_flags, int *out_flags, dou
     if (zobj->encoding == OBJ_ENCODING_BTREE) {
         zset *zs = objectGetVal(zobj);
 
-        OrderedIndexItem *old_node = zsetTableFind(zs, ele, sdslen(ele));
+        uint64_t mhash;
+        OrderedIndexItem *old_node = zsetTableFindHash(zs, ele, sdslen(ele), &mhash);
         if (old_node != NULL) {
             /* NX? Return, same element already exists. */
             if (nx) {
@@ -1022,7 +1023,7 @@ int zsetAdd(robj *zobj, double score, sds ele, int in_flags, int *out_flags, dou
             return 1;
         } else if (!xx) {
             OrderedIndexItem *new_node = orderedIndexInsert(zs->oi, score, ele, sdslen(ele));
-            zsetTableAdd(zs, new_node);
+            zsetTableAddHashed(zs, new_node, mhash);
             *out_flags |= ZADD_OUT_ADDED;
             if (newscore) *newscore = score;
             return 1;

@@ -296,6 +296,19 @@ void zsetTableConvertToPtr8(zset *zs) {
 
 /* ---------- lookups and writes ---------- */
 
+OrderedIndexItem *zsetTableFindHash(zset *zs, const char *ele, size_t len, uint64_t *hash_out) {
+    lookupKey k = {ele, len};
+    uint64_t hash = zsetHash(ele, len);
+    uint64_t h;
+    *hash_out = hash;
+    if (isPtr8(zs->tab)) {
+        if (!zsettab8Find(t8(zs->tab), hash, &k, &h)) return NULL;
+        return decode8(h);
+    }
+    if (!zsettab5Find(t5(zs->tab), hash, &k, &h)) return NULL;
+    return decode5(h);
+}
+
 OrderedIndexItem *zsetTableFind(zset *zs, const char *ele, size_t len) {
     lookupKey k = {ele, len};
     uint64_t hash = zsetHash(ele, len);
@@ -332,8 +345,7 @@ uint32_t zsetTableFindBatch(zset *zs, int n, const char *const *eles, const size
     return found;
 }
 
-void zsetTableAdd(zset *zs, const OrderedIndexItem *item) {
-    uint64_t hash = itemHash(item);
+void zsetTableAddHashed(zset *zs, const OrderedIndexItem *item, uint64_t hash) {
     if (!isPtr8(zs->tab)) {
         uint64_t h;
         if (encode5New(item, &h)) {
@@ -343,6 +355,10 @@ void zsetTableAdd(zset *zs, const OrderedIndexItem *item) {
         convertToPtr8(zs, NULL, NULL, NULL, 0);
     }
     zsettab8Add(t8(zs->tab), hash, encode8(item));
+}
+
+void zsetTableAdd(zset *zs, const OrderedIndexItem *item) {
+    zsetTableAddHashed(zs, item, itemHash(item));
 }
 
 OrderedIndexItem *zsetTableDelete(zset *zs, const char *ele, size_t len) {
@@ -413,10 +429,33 @@ void zsetTableMovedBatch(const OrderedIndexItem *const *old_items, const Ordered
     }
     if (w5) {
         bool all = true;
-        for (int i = 0; i < n; i++) {
-            bool ok = encode5(old_items[i], &oh[i]);
+        if (n > 1 && new_encode_fail_countdown == 0) {
+            /* All records of a batch come from one leaf block and go to one block, so the
+             * window of the first record serves the batch; a record outside it (never for a
+             * block inside one 1 GB window) takes the general path. */
+            uint64_t ow, nw;
+            bool ok = encode5(old_items[0], &oh[0]);
             serverAssert(ok);
-            if (all && !encode5New(new_items[i], &nh[i])) all = false;
+            all = encode5New(new_items[0], &nh[0]);
+            ow = oh[0] >> WIN_BITS;
+            nw = nh[0] >> WIN_BITS;
+            for (int i = 1; all && i < n; i++) {
+                uintptr_t a = (uintptr_t)old_items[i], b = (uintptr_t)new_items[i];
+                if (likely((a >> WIN_BITS) == win_key[ow] && (b >> WIN_BITS) == win_key[nw])) {
+                    oh[i] = (ow << WIN_BITS) | (a & WIN_MASK);
+                    nh[i] = (nw << WIN_BITS) | (b & WIN_MASK);
+                } else {
+                    ok = encode5(old_items[i], &oh[i]);
+                    serverAssert(ok);
+                    if (!encode5New(new_items[i], &nh[i])) all = false;
+                }
+            }
+        } else {
+            for (int i = 0; i < n; i++) {
+                bool ok = encode5(old_items[i], &oh[i]);
+                serverAssert(ok);
+                if (all && !encode5New(new_items[i], &nh[i])) all = false;
+            }
         }
         if (!all) {
             convertToPtr8(zs, hashes, old_items, new_items, n);
