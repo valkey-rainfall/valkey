@@ -164,15 +164,16 @@ OrderedIndexItem *orderedIndexItemCreate(double score, const char *ele, size_t l
 
 void orderedIndexItemSetScore(OrderedIndexItem *item, double score) {
     uint64_t sortable = scoreToSortable(score);
-    /* Only detached items are rewritten in place. */
+    /* Only detached items are rewritten in place: they keep the raw form. */
     const char *it = (const char *)item;
-    char *dst = fbtreeItemIsEscape(it) ? fbtreeItemEscapeSds(it) : (char *)it;
+    char *dst = fbtreeItemIsEscape(it) ? fbtreeItemEscapeSds(it) : (char *)it + 1;
     memcpy(dst, &sortable, SCORE_SIZE);
 }
 
 OrderedIndexItem *orderedIndexInsertItem(OrderedIndex *oi, OrderedIndexItem *item) {
     size_t klen;
-    const char *k = fbtreeItemKey((const char *)item, &klen);
+    char kb[FBTREE_ITEM_KEYBUF];
+    const char *k = fbtreeItemKeyBuf((const char *)item, &klen, kb);
     fbtreeItem h = fbtreeInsertKey((fbtreeIndex *)oi, k, klen);
     fbtreeItemFreeDetached((fbtreeItem)item);
     return (OrderedIndexItem *)h;

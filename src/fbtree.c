@@ -44,16 +44,17 @@ typedef struct {
     fbKey k;
     sds esc;
     size_t recsz;                         /* size of the encoded record in rec */
-    char rec[FBTREE_ITEM_MAX_RECORD]; /* the record to store */
+    char rec[FBTREE_ITEM_MAX_RECORD + 8]; /* the record to store (score field compacted) */
 } newKey;
 
 #define ITEM(r) ((fbtreeItem)(const void *)(r))
 #define REC(i) ((rec_t)(const void *)(i))
 
-/* Key of a record. */
-static inline fbKey recKey(rec_t r) {
+/* Contiguous key of a record. buf (FBTREE_ITEM_KEYBUF bytes) is used when the
+ * record holds a compact score; the result is valid while buf is. */
+static inline fbKey recKeyB(rec_t r, char *buf) {
     fbKey k;
-    k.p = fbtreeItemKey(r, &k.len);
+    k.p = fbtreeItemKeyBuf(r, &k.len, buf);
     return k;
 }
 static inline fbKey sdsKey(const_sds s) {
@@ -66,12 +67,55 @@ static inline int keyCmp(fbKey a, fbKey b) {
     if (c) return c;
     return a.len < b.len ? -1 : (a.len > b.len ? 1 : 0);
 }
-/* Compare a record with a key. */
+/* Compare a record with a key. Raw-score records compare in place; compact
+ * ones decode the 8 score bytes only, the member is compared where it is. */
+static int recCmpKeySlow(rec_t a, fbKey b);
 static inline int recCmpKey(rec_t a, fbKey b) {
-    return keyCmp(recKey(a), b);
+    unsigned char f = (unsigned char)a[-1];
+    size_t kl;
+    if (__builtin_expect((f & 7) == FBTREE_ITEM_TYPE_SHORT, 1)) {
+        kl = FBTREE_ITEM_SHORT_MIN_KEY + (f >> 3);
+    } else {
+        unsigned char l = (unsigned char)a[-2];
+        if (l == FBTREE_ITEM_ESC) return recCmpKeySlow(a, b);
+        kl = l;
+    }
+    /* A raw score field (first byte is no tag) leaves the key contiguous. */
+    if (__builtin_expect(!fbtIsTag((unsigned char)a[0]), 1)) return keyCmp((fbKey){a, kl}, b);
+    if (kl >= FBTREE_SCORE_BYTES && b.len >= FBTREE_SCORE_BYTES) {
+        uint64_t x = fbtFieldDecode(a), y = fbtLoadBE8(b.p);
+        if (x != y) return x < y ? -1 : 1;
+        return keyCmp((fbKey){a + fbtFieldLen(a), kl - FBTREE_SCORE_BYTES},
+                      (fbKey){b.p + FBTREE_SCORE_BYTES, b.len - FBTREE_SCORE_BYTES});
+    }
+    return recCmpKeySlow(a, b);
+}
+static __attribute__((noinline)) int recCmpKeySlow(rec_t a, fbKey b) {
+    if (fbtreeItemIsEscape(a)) {
+        char kbuf[1];
+        size_t alen;
+        const char *ap = fbtreeItemKeyBuf(a, &alen, kbuf);
+        return keyCmp((fbKey){ap, alen}, b);
+    }
+    size_t kl = fbtItemKeyLen(a);
+    if (kl < FBTREE_SCORE_BYTES || b.len < FBTREE_SCORE_BYTES) {
+        char kbuf[FBTREE_ITEM_KEYBUF];
+        size_t alen;
+        const char *ap = fbtreeItemKeyBuf(a, &alen, kbuf);
+        return keyCmp((fbKey){ap, alen}, b);
+    }
+    char sc[8];
+    fbtStoreBE8(sc, fbtFieldDecode(a));
+    int c = memcmp(sc, b.p, FBTREE_SCORE_BYTES);
+    if (c) return c;
+    return keyCmp((fbKey){a + fbtFieldLen(a), kl - FBTREE_SCORE_BYTES},
+                  (fbKey){b.p + FBTREE_SCORE_BYTES, b.len - FBTREE_SCORE_BYTES});
 }
 static inline int recCmpRec(rec_t a, rec_t b) {
-    return keyCmp(recKey(a), recKey(b));
+    char bb[FBTREE_ITEM_KEYBUF];
+    size_t bl;
+    const char *bp = fbtreeItemKeyBuf(b, &bl, bb);
+    return recCmpKey(a, (fbKey){bp, bl});
 }
 
 typedef enum {
@@ -672,7 +716,8 @@ void fbtreeFree(fbtreeIndex *fbt) {
 
 static void recomputeFeatures(innerNode *inner) {
     for (int i = 0; i < inner->header.num_items; i++) {
-        fbKey a = recKey(innerAnchors(inner)[i]);
+        char kb[FBTREE_ITEM_KEYBUF];
+        fbKey a = recKeyB(innerAnchors(inner)[i], kb);
         assert(a.len >= inner->prefix_len);
         for (int j = 0; j < FEATURE_SIZE; j++)
             innerFeatRow(inner, j)[i] = getFeatureByte(a, inner->prefix_len, j);
@@ -716,8 +761,9 @@ static bool updateCommonPrefix(innerNode *inner) {
 
     /* Common prefix of this node's first and last anchors (anchor values, not
      * all subtree keys; findChildIndex handles keys below the prefix). */
-    fbKey first_anchor = recKey(innerAnchors(inner)[0]);
-    fbKey last_anchor = recKey(innerAnchors(inner)[inner->header.num_items - 1]);
+    char kb1[FBTREE_ITEM_KEYBUF], kb2[FBTREE_ITEM_KEYBUF];
+    fbKey first_anchor = recKeyB(innerAnchors(inner)[0], kb1);
+    fbKey last_anchor = recKeyB(innerAnchors(inner)[inner->header.num_items - 1], kb2);
     size_t max_len = first_anchor.len < last_anchor.len ? first_anchor.len : last_anchor.len;
     size_t len = 0;
     while (len < max_len && first_anchor.p[len] == last_anchor.p[len]) len++;
@@ -754,7 +800,8 @@ static bool innerNodeInsert(innerNode *parent, const node *child, rec_t child_an
         innerNodeMoveChildren(parent, insert_index + 1, insert_index, num_to_move);
     }
 
-    fbKey ak = recKey(child_anchor);
+    char kb[FBTREE_ITEM_KEYBUF];
+    fbKey ak = recKeyB(child_anchor, kb);
     for (int j = 0; j < FEATURE_SIZE; j++)
         innerFeatRow(parent, j)[insert_index] = getFeatureByte(ak, parent->prefix_len, j);
     innerAnchors(parent)[insert_index] = child_anchor;
@@ -797,7 +844,8 @@ static void innerNodeRemoveChildrenRange(innerNode *parent, int start_idx, int e
 }
 
 static inline void innerNodeSetFeatures(innerNode *parent, int index) {
-    fbKey ak = recKey(innerAnchors(parent)[index]);
+    char kb[FBTREE_ITEM_KEYBUF];
+    fbKey ak = recKeyB(innerAnchors(parent)[index], kb);
     for (int j = 0; j < FEATURE_SIZE; j++)
         innerFeatRow(parent, j)[index] = getFeatureByte(ak, parent->prefix_len, j);
 }
@@ -1540,10 +1588,10 @@ fbtreeItem fbtreeInsert(fbtreeIndex *fbt, sds string) {
     nk.esc = NULL;
     if (nk.k.len > FBTREE_EMBED_MAX_KEY) {
         nk.esc = string; /* the record keeps the sds as its key storage */
-        nk.recsz = fbtreeItemEncodeRec(nk.rec, string, nk.k.len, string);
+        nk.recsz = fbtreeItemEncodeRec(nk.rec, string, nk.k.len, string, 1);
         return ITEM(treeInsert(fbt, &nk));
     }
-    nk.recsz = fbtreeItemEncodeRec(nk.rec, string, nk.k.len, NULL);
+    nk.recsz = fbtreeItemEncodeRec(nk.rec, string, nk.k.len, NULL, 1);
     rec_t h = treeInsert(fbt, &nk);
     sdsfree(string);
     return ITEM(h);
@@ -1557,7 +1605,7 @@ fbtreeItem fbtreeInsertKey(fbtreeIndex *fbt, const char *key, size_t len) {
         nk.esc = sdsnewlen(key, len);
         nk.k.p = nk.esc;
     }
-    nk.recsz = fbtreeItemEncodeRec(nk.rec, nk.k.p, len, nk.esc);
+    nk.recsz = fbtreeItemEncodeRec(nk.rec, nk.k.p, len, nk.esc, 1);
     return ITEM(treeInsert(fbt, &nk));
 }
 
@@ -1858,7 +1906,8 @@ bool fbtreeDelete(fbtreeIndex *fbt, fbtreeItem item_) {
 
     /* The key stays readable until the record is removed; the descent does not
      * read it after a successful removal. */
-    deleteResult result = subtreeDeleteItem(fbt, fbt->root, item, recKey(item));
+    char kb[FBTREE_ITEM_KEYBUF];
+    deleteResult result = subtreeDeleteItem(fbt, fbt->root, item, recKeyB(item, kb));
     if (!result.delete_executed) return false;
     if (result.replaced) fbt->root = result.replaced;
 
@@ -1952,7 +2001,8 @@ static rec_t popEnd(fbtreeIndex *fbt, TraversalHint hint, void *buf, sds *out) {
         ret = (const char *)buf + hdr;
     } else {
         size_t len;
-        const char *kp = fbtreeItemKey(item, &len);
+        char kb[FBTREE_ITEM_KEYBUF];
+        const char *kp = fbtreeItemKeyBuf(item, &len, kb);
         *out = sdsnewlen(kp, len);
     }
 
@@ -2049,7 +2099,8 @@ static long subtreeGetIndexOfItem(node *n, rec_t item, fbKey key) {
 /* Get rank of an item given its handle (from a hashtable lookup). */
 long fbtreeGetIndexOfItem(fbtreeIndex *fbt, fbtreeItem item) {
     if (!fbt->root || !item) return -1;
-    return subtreeGetIndexOfItem(fbt->root, REC(item), recKey(REC(item)));
+    char kb[FBTREE_ITEM_KEYBUF];
+    return subtreeGetIndexOfItem(fbt->root, REC(item), recKeyB(REC(item), kb));
 }
 
 unsigned long fbtreeLength(fbtreeIndex *fbt) {
@@ -2213,7 +2264,13 @@ void fbtreeSeekToRank(fbtreeIterator *iterator, unsigned long rank) {
 /* The 8-byte score prefix of a record. Every key is at least SCORE_SIZE long
  * in the zset use; shorter keys (tests) compare as zero-padded. */
 static inline int recCmpScore(rec_t r, const char *score) {
-    fbKey k = recKey(r);
+    if (!fbtreeItemIsEscape(r) && fbtItemKeyLen(r) >= SCORE_SIZE) {
+        if (!fbtIsTag((unsigned char)r[0])) return memcmp(r, score, SCORE_SIZE);
+        uint64_t x = fbtFieldDecode(r), y = fbtLoadBE8(score);
+        return x < y ? -1 : (x > y ? 1 : 0);
+    }
+    char kb[FBTREE_ITEM_KEYBUF];
+    fbKey k = recKeyB(r, kb);
     if (k.len >= SCORE_SIZE) return memcmp(k.p, score, SCORE_SIZE);
     char pad[SCORE_SIZE] = {0};
     memcpy(pad, k.p, k.len);
@@ -3308,7 +3365,8 @@ typedef struct {
 } validateResult;
 
 static void printBinaryString(rec_t r) {
-    fbKey k = recKey(r);
+    char kb[FBTREE_ITEM_KEYBUF];
+    fbKey k = recKeyB(r, kb);
     for (size_t i = 0; i < k.len; i++) {
         char c = k.p[i];
         if (c >= 32 && c < 127) {
@@ -3390,7 +3448,8 @@ static validateResult validateLeaf(leafNode *leaf, int depth, bool verbose, vali
             }
             if (fbtreeItemIsEscape(h)) {
                 size_t kl;
-                fbtreeItemKey(h, &kl);
+                char kbx[FBTREE_ITEM_KEYBUF];
+                fbtreeItemKeyBuf(h, &kl, kbx);
                 if (kl <= FBTREE_EMBED_MAX_KEY) {
                     valid = false;
                     validateFail(err, "leaf at depth %d item %zu: escaped key of %zu bytes fits inline", depth, i, kl);
@@ -3497,7 +3556,8 @@ static validateResult validateInner(innerNode *inner, int depth, bool verbose, v
 
         /* Validate anchor starts with prefix */
         const char *prefix = innerNodeGetPrefix(inner);
-        fbKey ak = anchor ? recKey(anchor) : (fbKey){"", 0};
+        char akb[FBTREE_ITEM_KEYBUF];
+        fbKey ak = anchor ? recKeyB(anchor, akb) : (fbKey){"", 0};
         bool prefix_ok = ak.len >= inner->prefix_len &&
                          memcmp(ak.p, prefix, inner->prefix_len) == 0;
 
@@ -3877,11 +3937,14 @@ size_t fbtreeEstimateStructureMemory(fbtreeIndex *fbt) {
 /* ========== Item API ========== */
 
 const char *fbtreeItemGetKey(fbtreeItem item, size_t *len) {
-    return fbtreeItemKey(REC(item), len);
+    static __thread char ring[8][FBTREE_ITEM_KEYBUF];
+    static __thread unsigned ri;
+    return fbtreeItemKeyBuf(REC(item), len, ring[ri++ & 7]);
 }
 
 sds fbtreeItemDupKey(fbtreeItem item) {
-    fbKey k = recKey(REC(item));
+    char kb[FBTREE_ITEM_KEYBUF];
+    fbKey k = recKeyB(REC(item), kb);
     return sdsnewlen(k.p, k.len);
 }
 
@@ -3900,8 +3963,8 @@ fbtreeItem fbtreeItemCreateDetached(const char *key, size_t len) {
         esc = sdsnewlen(key, len);
         key = esc;
     }
-    char rb[FBTREE_ITEM_MAX_RECORD];
-    size_t rs = fbtreeItemEncodeRec(rb, key, len, esc);
+    char rb[FBTREE_ITEM_MAX_RECORD + 8];
+    size_t rs = fbtreeItemEncodeRec(rb, key, len, esc, 2);
     size_t hdr = len > FBTREE_EMBED_MAX_KEY ? 2 : fbtreeItemHdrForKey(len);
     char *b = zmalloc(rs);
     fbtreeItemCopyRecord(b, rb + hdr, hdr, rs);

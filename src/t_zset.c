@@ -2651,7 +2651,7 @@ void genericZrangebyrankCommand(zrange_result_handler *handler,
             const char *ele_ptr;
             size_t ele_len;
             orderedIndexItemGetElement(ln, &ele_ptr, &ele_len);
-            handler->emitResultFromCBuffer(handler, ele_ptr, ele_len, orderedIndexItemGetScore(ln));
+            handler->emitResultFromCBuffer(handler, ele_ptr, ele_len, handler->withscores ? orderedIndexItemGetScore(ln) : 0);
         }
     } else {
         serverPanic("Unknown sorted set encoding");
@@ -2775,7 +2775,7 @@ void genericZrangebyscoreCommand(zrange_result_handler *handler,
             const char *ele_ptr;
             size_t ele_len;
             orderedIndexItemGetElement(ln, &ele_ptr, &ele_len);
-            handler->emitResultFromCBuffer(handler, ele_ptr, ele_len, orderedIndexItemGetScore(ln));
+            handler->emitResultFromCBuffer(handler, ele_ptr, ele_len, handler->withscores ? orderedIndexItemGetScore(ln) : 0);
         }
     } else {
         serverPanic("Unknown sorted set encoding");
@@ -3010,7 +3010,7 @@ void genericZrangebylexCommand(zrange_result_handler *handler,
             }
 
             rangelen++;
-            handler->emitResultFromCBuffer(handler, ele_ptr, ele_len, orderedIndexItemGetScore(ln));
+            handler->emitResultFromCBuffer(handler, ele_ptr, ele_len, handler->withscores ? orderedIndexItemGetScore(ln) : 0);
         }
     } else {
         serverPanic("Unknown sorted set encoding");
