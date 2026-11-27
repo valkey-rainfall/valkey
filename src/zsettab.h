@@ -29,9 +29,12 @@
  * whole scan is emitted exactly once, an entry added or deleted during the
  * scan at most once (the exact contract is at zsettabXScan in zsettab_decl.h).
  *
- * The implementation (zsettab_impl.h) is written for an entry width ZT_W and
- * compiled by zsettab8.c: zsettab8* functions, 8 byte handles (uint64_t), 6
- * per bucket. The names carry the width.
+ * Two widths are built from one implementation (zsettab_impl.h), because the
+ * slot count and the entry packing differ per width and a runtime width would
+ * cost a branch on every slot access:
+ *   zsettab5*  5 byte handles (low 40 bits of a uint64_t), 10 per bucket
+ *   zsettab8*  8 byte handles (uint64_t), 6 per bucket
+ * The API is the same for both; only the names differ.
  *
  * Not thread safe. Lookups advance an incremental rehash, so they are not
  * const either. */
@@ -43,6 +46,16 @@
 #define ZSETTAB_BATCH_MAX 16
 
 #define ZT_HANDLE uint64_t
+#define ZT_T zsettab5
+#define ZT_TYPE zsettab5Type
+#define ZT_SCANFN zsettab5ScanFunction
+#define ZT_NAME(x) zsettab5##x
+#include "zsettab_decl.h"
+#undef ZT_T
+#undef ZT_TYPE
+#undef ZT_SCANFN
+#undef ZT_NAME
+
 #define ZT_T zsettab8
 #define ZT_TYPE zsettab8Type
 #define ZT_SCANFN zsettab8ScanFunction

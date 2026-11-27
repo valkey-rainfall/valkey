@@ -4,8 +4,8 @@
  * SPDX-License-Identifier: BSD-3-Clause
  */
 
-/* The compact table (zsettab8) against a reference map, and the zset table
- * driven like t_zset.c over variable-leaf indexes. */
+/* The 5 and 8 byte widths of the compact table, and the zset table
+ * (WIN5 / PTR8 entries) driven like t_zset.c over variable-leaf indexes. */
 
 #include "generated_wrappers.hpp"
 
@@ -41,17 +41,18 @@ struct Rng {
     }
 };
 
-/* ---------- the table: differential against unordered_map ---------- */
+/* ---------- widths 5 and 8: differential against unordered_map ---------- */
 
-/* Record store: handle -> key. Handles use high bits so that the whole 8 byte
- * entry is exercised. */
+/* Record store: handle -> key. Handles use the high bits the width keeps
+ * (40 bits for 5 B, 64 for 8 B) so that entry packing is exercised. */
 struct WStore {
     std::vector<uint64_t> keys;
+    int width;
     uint64_t handleOf(size_t i) const {
-        return (uint64_t)i | 0xA5C3000000000000ull;
+        return width == 5 ? (((uint64_t)i << 14) | 0x2A5) : ((uint64_t)i | 0xA5C3000000000000ull);
     }
     size_t indexOf(uint64_t h) const {
-        return (size_t)(h & 0xFFFFFFFFFFFFull);
+        return width == 5 ? (size_t)(h >> 14) : (size_t)(h & 0xFFFFFFFFFFFFull);
     }
     static uint64_t hashKey(uint64_t k) {
         uint64_t x = k + 0x9E3779B97F4A7C15ull;
@@ -75,12 +76,15 @@ static void wScan(void *priv, uint64_t h) {
     ((std::vector<uint64_t> *)priv)->push_back(h);
 }
 
+static const zsettab5Type kType5 = {wHash, wEq, nullptr};
 static const zsettab8Type kType8 = {wHash, wEq, nullptr};
 
-#define WIDTH_DIFFERENTIAL(TYPE, W)                                                                          \
+/* The same operations on either width (Z: zsettab5 or zsettab8 function names). */
+#define WIDTH_DIFFERENTIAL(Z, TYPE, W)                                                                       \
     do {                                                                                                     \
         WStore st;                                                                                           \
-        auto *t = zsettab8Create(&TYPE, &st);                                                                     \
+        st.width = W;                                                                                        \
+        auto *t = Z##Create(&TYPE, &st);                                                                     \
         std::unordered_map<uint64_t, uint64_t> ref; /* key -> handle */                                      \
         Rng rng(77 + W);                                                                                     \
         const uint64_t space = 40000;                                                                        \
@@ -95,12 +99,12 @@ static const zsettab8Type kType8 = {wHash, wEq, nullptr};
                 if (it == ref.end()) {                                                                       \
                     st.keys.push_back(k);                                                                    \
                     uint64_t h = st.handleOf(st.keys.size() - 1);                                            \
-                    zsettab8Add(t, hash, h);                                                                      \
+                    Z##Add(t, hash, h);                                                                      \
                     ref[k] = h;                                                                              \
                 }                                                                                            \
             } else if (what < (shrinking ? 75 : 80)) {                                                       \
                 uint64_t h = 0;                                                                              \
-                bool f = zsettab8Delete(t, hash, &k, &h);                                                         \
+                bool f = Z##Delete(t, hash, &k, &h);                                                         \
                 ASSERT_EQ(f, it != ref.end());                                                               \
                 if (f) {                                                                                     \
                     ASSERT_EQ(h, it->second);                                                                \
@@ -111,18 +115,18 @@ static const zsettab8Type kType8 = {wHash, wEq, nullptr};
                     /* The record moves: same key, new handle. */                                            \
                     st.keys.push_back(k);                                                                    \
                     uint64_t nh = st.handleOf(st.keys.size() - 1);                                           \
-                    ASSERT_TRUE(zsettab8Replace(t, hash, it->second, nh));                                        \
+                    ASSERT_TRUE(Z##Replace(t, hash, it->second, nh));                                        \
                     it->second = nh;                                                                         \
                 }                                                                                            \
             } else {                                                                                         \
                 uint64_t h = 0;                                                                              \
-                bool f = zsettab8Find(t, hash, &k, &h);                                                           \
+                bool f = Z##Find(t, hash, &k, &h);                                                           \
                 ASSERT_EQ(f, it != ref.end());                                                               \
                 if (f) { ASSERT_EQ(h, it->second); }                                                           \
             }                                                                                                \
             if (op % 20000 == 0) {                                                                           \
-                ASSERT_TRUE(zsettab8Validate(t)) << "op " << op;                                                  \
-                ASSERT_EQ(zsettab8Size(t), ref.size());                                                           \
+                ASSERT_TRUE(Z##Validate(t)) << "op " << op;                                                  \
+                ASSERT_EQ(Z##Size(t), ref.size());                                                           \
             }                                                                                                \
         }                                                                                                    \
         /* Batch find of 16. */                                                                              \
@@ -134,7 +138,7 @@ static const zsettab8Type kType8 = {wHash, wEq, nullptr};
                 hs[i] = WStore::hashKey(ks[i]);                                                              \
                 kp[i] = &ks[i];                                                                              \
             }                                                                                                \
-            uint32_t found = zsettab8FindBatch(t, 16, hs, kp, out);                                               \
+            uint32_t found = Z##FindBatch(t, 16, hs, kp, out);                                               \
             for (int i = 0; i < 16; i++) {                                                                   \
                 auto f = ref.find(ks[i]);                                                                    \
                 ASSERT_EQ((found >> i) & 1, f != ref.end() ? 1u : 0u);                                       \
@@ -142,11 +146,11 @@ static const zsettab8Type kType8 = {wHash, wEq, nullptr};
             }                                                                                                \
         }                                                                                                    \
         /* Full scan returns every entry exactly once on a static table. */                                  \
-        while (zsettab8IsRehashing(t)) zsettab8RehashSteps(t, 1000);                                                   \
+        while (Z##IsRehashing(t)) Z##RehashSteps(t, 1000);                                                   \
         std::vector<uint64_t> seen;                                                                          \
         uint64_t cur = 0;                                                                                    \
         do {                                                                                                 \
-            cur = zsettab8Scan(t, cur, wScan, &seen);                                                             \
+            cur = Z##Scan(t, cur, wScan, &seen);                                                             \
         } while (cur);                                                                                       \
         std::sort(seen.begin(), seen.end());                                                                 \
         ASSERT_EQ(seen.size(), ref.size());                                                                  \
@@ -155,34 +159,50 @@ static const zsettab8Type kType8 = {wHash, wEq, nullptr};
         /* Fair random returns live entries. */                                                              \
         for (int r = 0; r < 1000; r++) {                                                                     \
             uint64_t h;                                                                                      \
-            ASSERT_TRUE(zsettab8FairRandom(t, &h));                                                               \
+            ASSERT_TRUE(Z##FairRandom(t, &h));                                                               \
             ASSERT_TRUE(std::binary_search(seen.begin(), seen.end(), h));                                    \
         }                                                                                                    \
-        ASSERT_TRUE(zsettab8Validate(t));                                                                         \
-        zsettab8Release(t);                                                                                       \
+        ASSERT_TRUE(Z##Validate(t));                                                                         \
+        Z##Release(t);                                                                                       \
     } while (0)
+
+TEST(ZsetTabWidth, differential5) {
+    init_genrand64(5);
+    WIDTH_DIFFERENTIAL(zsettab5, kType5, 5);
+}
 
 TEST(ZsetTabWidth, differential8) {
     init_genrand64(8);
-    WIDTH_DIFFERENTIAL(kType8, 8);
+    WIDTH_DIFFERENTIAL(zsettab8, kType8, 8);
 }
 
-/* A bucket holds 6 entries: a table of n entries uses the expected number of
- * 64 B buckets (np2 sizes, fill limit 85 %). */
+/* 5 B buckets hold 10 entries, 8 B buckets 6: a table of n entries uses the
+ * expected number of 64 B buckets (np2 sizes, fill limit 80 / 85 %). */
 TEST(ZsetTabWidth, bucket_geometry) {
-    WStore st8;
+    WStore st5, st8;
+    st5.width = 5;
+    st8.width = 8;
+    zsettab5 *a = zsettab5Create(&kType5, &st5);
     zsettab8 *b = zsettab8Create(&kType8, &st8);
     const size_t n = 100000;
     for (size_t i = 0; i < n; i++) {
+        st5.keys.push_back(i);
         st8.keys.push_back(i);
+        zsettab5Add(a, WStore::hashKey(i), st5.handleOf(i));
         zsettab8Add(b, WStore::hashKey(i), st8.handleOf(i));
     }
+    while (zsettab5IsRehashing(a)) zsettab5RehashSteps(a, 1000);
     while (zsettab8IsRehashing(b)) zsettab8RehashSteps(b, 1000);
     /* Fill of the home slots is between the fill after a 25% step and the limit. */
+    double f5 = (double)n / ((zsettab5Buckets(a) - 2) * 10.0);
     double f8 = (double)n / ((zsettab8Buckets(b) - 2) * 6.0);
+    EXPECT_GT(f5, 0.55);
+    EXPECT_LE(f5, 0.80);
     EXPECT_GT(f8, 0.55);
     EXPECT_LE(f8, 0.85);
+    EXPECT_TRUE(zsettab5Validate(a));
     EXPECT_TRUE(zsettab8Validate(b));
+    zsettab5Release(a);
     zsettab8Release(b);
 }
 
@@ -245,15 +265,24 @@ static std::string member(uint32_t *seed) {
     return s;
 }
 
-static void runZsetWorkload(int ops, unsigned seed0) {
+enum Mode { MODE_WIN5, MODE_PTR8, MODE_CONVERT_AT_OP, MODE_FAIL_NEW_ENCODE };
+
+static void runZsetWorkload(Mode mode, int ops, unsigned seed0) {
+    int old = zsetTableSetForcePtr8(mode == MODE_PTR8);
     zset zsv;
     zset *zs = &zsv;
     zs->tab = zsetTableCreate();
     zs->oi = orderedIndexCreate();
     zsetAttachIndexHook(zs);
+    ASSERT_EQ(zsetTableIsPtr8(zs->tab), mode == MODE_PTR8);
+    if (mode == MODE_FAIL_NEW_ENCODE) zsetTableFailNewEncodeAfter(2500);
     std::map<std::string, double> ref;
     uint32_t seed = seed0;
     for (int op = 0; op < ops; op++) {
+        if (mode == MODE_CONVERT_AT_OP && op == ops / 2) {
+            zsetTableConvertToPtr8(zs);
+            ASSERT_TRUE(zsetTableIsPtr8(zs->tab));
+        }
         int t = rand_r(&seed) % 100;
         if (t < 45 || ref.size() < 50) {
             /* ZADD new or update, as zsetAdd does it. */
@@ -309,6 +338,10 @@ static void runZsetWorkload(int ops, unsigned seed0) {
         }
         ASSERT_TRUE(zsetCheck(zs, ref)) << "after op " << op << " type " << t;
     }
+    if (mode == MODE_CONVERT_AT_OP || mode == MODE_FAIL_NEW_ENCODE) {
+        ASSERT_TRUE(zsetTableIsPtr8(zs->tab));
+    }
+    zsetTableFailNewEncodeAfter(0);
 
     /* ZSCAN: a full scan returns every element. */
     std::vector<const OrderedIndexItem *> got;
@@ -333,6 +366,7 @@ static void runZsetWorkload(int ops, unsigned seed0) {
     orderedIndexSetMovedBatchCallback(zs->oi, NULL);
     zsetTableRelease(zs->tab);
     orderedIndexFree(zs->oi);
+    zsetTableSetForcePtr8(old);
 }
 
 class ZsetTableTest : public ::testing::Test {
@@ -349,8 +383,22 @@ class ZsetTableTest : public ::testing::Test {
     }
 };
 
-TEST_F(ZsetTableTest, ChurnValidAfterEveryOp) {
-    runZsetWorkload(6000, 2025);
+TEST_F(ZsetTableTest, Win5ChurnValidAfterEveryOp) {
+    runZsetWorkload(MODE_WIN5, 6000, 2024);
+}
+
+TEST_F(ZsetTableTest, ForcedPtr8ChurnValidAfterEveryOp) {
+    runZsetWorkload(MODE_PTR8, 6000, 2025);
+}
+
+TEST_F(ZsetTableTest, ConvertToPtr8MidRun) {
+    runZsetWorkload(MODE_CONVERT_AT_OP, 6000, 2026);
+}
+
+/* An address that does not fit WIN5 in the middle of an add, a single move
+ * or a leaf rebuild batch: the table rebuilds as PTR8 inside the hook. */
+TEST_F(ZsetTableTest, EncodeFailureRebuildsAsPtr8) {
+    for (unsigned s = 0; s < 6; s++) runZsetWorkload(MODE_FAIL_NEW_ENCODE, 4000, 3000 + s);
 }
 
 /* A zset of n members, member i is "m<i*7919 % 100003>", score i % 977. */
@@ -372,6 +420,108 @@ static void releaseZset(zset *zs) {
     orderedIndexFree(zs->oi);
 }
 
+/* A WIN5 -> PTR8 rebuild drops the pause counts, so a background
+ * iteration (or a bulk-delete loop) that holds a pause and then converts the
+ * table hits assert(pause > 0) on the new table when it resumes. The new table
+ * must carry the counts. Before the fix the resume below aborts. */
+TEST_F(ZsetTableTest, ConvertCarriesPauseState) {
+    int old = zsetTableSetForcePtr8(0);
+    zset zsv;
+    zset *zs = &zsv;
+    zs->tab = zsetTableCreate();
+    zs->oi = orderedIndexCreate();
+    zsetAttachIndexHook(zs);
+    std::map<std::string, double> ref;
+    fillZset(zs, ref, 0, 2000);
+    ASSERT_FALSE(zsetTableIsPtr8(zs->tab));
+    /* A reader holds the table paused (rehash and shrink), then it is converted. */
+    zsetTablePauseRehashing(zs->tab);
+    zsetTablePauseAutoShrink(zs);
+    zsetTableConvertToPtr8(zs);
+    ASSERT_TRUE(zsetTableIsPtr8(zs->tab));
+    /* The new table carries the counts, so these resumes do not assert. */
+    zsetTableResumeAutoShrink(zs);
+    zsetTableResumeRehashing(zs->tab);
+    ASSERT_TRUE(zsetCheck(zs, ref));
+    fillZset(zs, ref, 2000, 5000);
+    ASSERT_TRUE(zsetCheck(zs, ref));
+    releaseZset(zs);
+    zsetTableSetForcePtr8(old);
+}
+
+/* A scan callback that adds a member can make the WIN5 table
+ * rebuild as PTR8 while the scan is reading the old table. The rebuild must not
+ * free the old table under the scan. This callback, on its first call, forces
+ * the next new encode to fail so the add converts the table mid-scan. Before
+ * the fix the old table was freed and the next scan step read freed memory. */
+struct ConvScanCtx {
+    zset *zs;
+    std::map<std::string, double> *ref;
+    int adds;
+    long long converting_rewrites; /* table rewrites of the add that converted the table */
+    std::set<std::string> seen;
+};
+/* Reads every emitted member (a stale entry reads a freed record under ASAN)
+ * and, while the table is WIN5, adds a member per call with the test hook set
+ * so that the SECOND new-handle encode fails: an add that moves no record
+ * encodes once (the add itself) and passes; the first add whose insert
+ * rebuilds a leaf fails inside the moved batch, so the table is rebuilt as
+ * PTR8 from the hook with n > 0 records in flight, while this scan reads it. */
+static void convScanCb(void *privdata, const OrderedIndexItem *item) {
+    ConvScanCtx *c = (ConvScanCtx *)privdata;
+    const char *p;
+    size_t len;
+    orderedIndexItemGetElement(item, &p, &len);
+    c->seen.insert(std::string(p, len));
+    if (zsetTableIsPtr8(c->zs->tab) || c->adds >= 2000) return;
+    zsetTableFailNewEncodeAfter(2);
+    long long before = zset_table_rewrites;
+    std::string m = "conv-add-" + std::to_string(c->adds++);
+    OrderedIndexItem *n = orderedIndexInsert(c->zs->oi, 1.0 + c->adds, m.data(), m.size());
+    zsetTableAdd(c->zs, n);
+    (*c->ref)[m] = 1.0 + c->adds;
+    if (zsetTableIsPtr8(c->zs->tab)) c->converting_rewrites = zset_table_rewrites - before;
+    zsetTableFailNewEncodeAfter(0);
+}
+/* Small sets (one or two leaves), so that the rebuild that converts the table
+ * moves most records and the entries the scan still reads from the old table
+ * in the same call point at a freed leaf block (heap-use-after-free under
+ * ASAN before the fix: the scan kept reading the old table). */
+TEST_F(ZsetTableTest, ScanAddTriggersConvertToPtr8) {
+    for (int round = 0; round < 8; round++) {
+        int old = zsetTableSetForcePtr8(0);
+        zset zsv;
+        zset *zs = &zsv;
+        zs->tab = zsetTableCreate();
+        zs->oi = orderedIndexCreate();
+        zsetAttachIndexHook(zs);
+        std::map<std::string, double> ref;
+        fillZset(zs, ref, round * 1000, round * 1000 + 100 + round * 4);
+        ASSERT_FALSE(zsetTableIsPtr8(zs->tab));
+        ConvScanCtx c = {zs, &ref, 0, 0, {}};
+        unsigned long cursor = 0;
+        do {
+            cursor = zsetTableScan(zs, cursor, convScanCb, &c);
+        } while (cursor);
+        zsetTableFailNewEncodeAfter(0);
+        /* The table was rebuilt from inside a moved hook (the converting add
+         * rewrote entries), the scan did not crash or read a freed record,
+         * every member present for the whole scan was emitted at least once,
+         * and every member, including those added mid-scan, is present. */
+        ASSERT_TRUE(zsetTableIsPtr8(zs->tab)) << "round " << round;
+        ASSERT_GT(c.converting_rewrites, 0) << "round " << round << " adds " << c.adds;
+        for (auto &kv : ref) {
+            if (kv.first.compare(0, 9, "conv-add-") == 0) continue;
+            ASSERT_TRUE(c.seen.count(kv.first)) << kv.first;
+        }
+        ASSERT_TRUE(zsetCheck(zs, ref));
+        fillZset(zs, ref, 50000, 53000);
+        ASSERT_TRUE(zsetCheck(zs, ref));
+        releaseZset(zs);
+        zsetTableSetForcePtr8(old);
+    }
+}
+
 /* Adds members one at a time until the table starts a rehash, then moves the
  * rehash forward by `depth` steps. Returns false when no rehash started. */
 static bool growIntoRehash(zset *zs, std::map<std::string, double> &ref, int *next, int depth) {
@@ -383,6 +533,37 @@ static bool growIntoRehash(zset *zs, std::map<std::string, double> &ref, int *ne
         if (zsetTableIsRehashing(zs->tab)) return true;
     }
     return false;
+}
+
+/* A WIN5 -> PTR8 rebuild while the table is in the middle of a
+ * rehash. The rebuild walked the table with the cursor scan, which emits the
+ * entries of the old table's wide buckets once per overlapping new bucket
+ * (2-3 times), so the size assert of the rebuild fired and the server
+ * crashed. Convert at several depths of several rehashes. */
+TEST_F(ZsetTableTest, ConvertToPtr8WhileRehashing) {
+    for (int round = 0; round < 8; round++) {
+        int old = zsetTableSetForcePtr8(0);
+        zset zsv;
+        zset *zs = &zsv;
+        zs->tab = zsetTableCreate();
+        zs->oi = orderedIndexCreate();
+        zsetAttachIndexHook(zs);
+        ASSERT_FALSE(zsetTableIsPtr8(zs->tab));
+        std::map<std::string, double> ref;
+        int next = 0;
+        fillZset(zs, ref, 0, 300 + round * 1700);
+        ASSERT_TRUE(growIntoRehash(zs, ref, &next, round * 5)) << "round " << round;
+        ASSERT_TRUE(zsetTableIsRehashing(zs->tab));
+        zsetTableConvertToPtr8(zs);
+        ASSERT_TRUE(zsetTableIsPtr8(zs->tab));
+        ASSERT_FALSE(zsetTableIsRehashing(zs->tab));
+        ASSERT_TRUE(zsetCheck(zs, ref)) << "round " << round;
+        /* Keep going on the PTR8 table. */
+        fillZset(zs, ref, next, next + 3000);
+        ASSERT_TRUE(zsetCheck(zs, ref)) << "round " << round;
+        releaseZset(zs);
+        zsetTableSetForcePtr8(old);
+    }
 }
 
 /* Counts how often every element comes out of a full cursor scan. */
@@ -401,36 +582,40 @@ static std::map<std::string, int> scanCounts(zset *zs, int steps_between_calls, 
 }
 
 /* ZSCAN during a rehash. A full scan of a table that does not change
- * returns every member exactly once, with one or two tables live (the generic
+ * returns every member exactly once, with one or two tables live (base's
  * hashtable does the same). With rehash steps between the calls, members
  * present for the whole scan come out exactly once too: the cursor is a
  * position in the hash space and each call returns the members of one hash
  * range, whichever table they are in. */
 TEST_F(ZsetTableTest, ScanDuringRehashExactlyOnce) {
-    for (int round = 0; round < 6; round++) {
-        zset zsv;
-        zset *zs = &zsv;
-        zs->tab = zsetTableCreate();
-        zs->oi = orderedIndexCreate();
-        zsetAttachIndexHook(zs);
-        std::map<std::string, double> ref;
-        int next = 0;
-        fillZset(zs, ref, 0, 300 + round * 4000);
-        ASSERT_TRUE(growIntoRehash(zs, ref, &next, round * 3)) << "round " << round;
-        ASSERT_TRUE(zsetTableIsRehashing(zs->tab));
-        int calls;
-        /* Table unchanged during the scan. */
-        std::map<std::string, int> seen = scanCounts(zs, 0, &calls);
-        ASSERT_TRUE(zsetTableIsRehashing(zs->tab));
-        ASSERT_EQ(seen.size(), ref.size()) << "round " << round;
-        for (auto &kv : seen) ASSERT_EQ(kv.second, 1) << "round " << round << " member " << kv.first;
-        /* Rehash moves on between the calls (and finishes during the scan
-         * in the later rounds). */
-        seen = scanCounts(zs, 1 + round * 7, &calls);
-        ASSERT_EQ(seen.size(), ref.size()) << "round " << round;
-        for (auto &kv : seen) ASSERT_EQ(kv.second, 1) << "round " << round << " member " << kv.first;
-        ASSERT_TRUE(zsetCheck(zs, ref));
-        releaseZset(zs);
+    for (int ptr8 = 0; ptr8 < 2; ptr8++) {
+        for (int round = 0; round < 6; round++) {
+            int old = zsetTableSetForcePtr8(ptr8);
+            zset zsv;
+            zset *zs = &zsv;
+            zs->tab = zsetTableCreate();
+            zs->oi = orderedIndexCreate();
+            zsetAttachIndexHook(zs);
+            std::map<std::string, double> ref;
+            int next = 0;
+            fillZset(zs, ref, 0, 300 + round * 4000);
+            ASSERT_TRUE(growIntoRehash(zs, ref, &next, round * 3)) << "round " << round;
+            ASSERT_TRUE(zsetTableIsRehashing(zs->tab));
+            int calls;
+            /* Table unchanged during the scan. */
+            std::map<std::string, int> seen = scanCounts(zs, 0, &calls);
+            ASSERT_TRUE(zsetTableIsRehashing(zs->tab));
+            ASSERT_EQ(seen.size(), ref.size()) << "round " << round;
+            for (auto &kv : seen) ASSERT_EQ(kv.second, 1) << "round " << round << " member " << kv.first;
+            /* Rehash moves on between the calls (and finishes during the scan
+             * in the later rounds). */
+            seen = scanCounts(zs, 1 + round * 7, &calls);
+            ASSERT_EQ(seen.size(), ref.size()) << "round " << round;
+            for (auto &kv : seen) ASSERT_EQ(kv.second, 1) << "round " << round << " member " << kv.first;
+            ASSERT_TRUE(zsetCheck(zs, ref));
+            releaseZset(zs);
+            zsetTableSetForcePtr8(old);
+        }
     }
 }
 
@@ -438,6 +623,7 @@ TEST_F(ZsetTableTest, ScanDuringRehashExactlyOnce) {
  * present for the whole scan exactly once. The table grows through several
  * rehashes during the scan. */
 TEST_F(ZsetTableTest, ScanWhileGrowingNoDuplicates) {
+    int old = zsetTableSetForcePtr8(0);
     zset zsv;
     zset *zs = &zsv;
     zs->tab = zsetTableCreate();
@@ -463,6 +649,37 @@ TEST_F(ZsetTableTest, ScanWhileGrowingNoDuplicates) {
     for (auto &kv : seen) ASSERT_LE(kv.second, 1) << "member " << kv.first;
     ASSERT_TRUE(zsetCheck(zs, ref));
     releaseZset(zs);
+    zsetTableSetForcePtr8(old);
+}
+
+/* WIN5 entries keep only address bits: the decoded pointer equals the record. */
+TEST_F(ZsetTableTest, Win5HandlesUseNoTagBits) {
+    int old = zsetTableSetForcePtr8(0);
+    zset zsv;
+    zset *zs = &zsv;
+    zs->tab = zsetTableCreate();
+    zs->oi = orderedIndexCreate();
+    zsetAttachIndexHook(zs);
+    ASSERT_FALSE(zsetTableIsPtr8(zs->tab));
+    for (int i = 0; i < 20000; i++) {
+        std::string m = "m" + std::to_string(i * 7919 % 20011);
+        OrderedIndexItem *n = orderedIndexInsert(zs->oi, (double)(i % 977), m.data(), m.size());
+        zsetTableAdd(zs, n);
+        ASSERT_EQ(((uintptr_t)n) >> 48, 0u);
+    }
+    ASSERT_GE(zsetTableWindowsUsed(), 1);
+    ASSERT_LE(zsetTableWindowsUsed(), 64);
+    std::map<std::string, double> ref;
+    OrderedIndexIterator iter;
+    orderedIndexInitIterator(&iter, zs->oi);
+    OrderedIndexItem *it;
+    while ((it = orderedIndexNext(&iter)) != NULL) ref[itemEle(it)] = orderedIndexItemGetScore(it);
+    ASSERT_TRUE(zsetCheck(zs, ref));
+    orderedIndexSetMovedCallback(zs->oi, NULL, NULL);
+    orderedIndexSetMovedBatchCallback(zs->oi, NULL);
+    zsetTableRelease(zs->tab);
+    orderedIndexFree(zs->oi);
+    zsetTableSetForcePtr8(old);
 }
 
 } // namespace

@@ -23,12 +23,13 @@
  * finds the spilled entries of a home bucket in the few spill buckets that
  * cover its key range. */
 
-/* This file is the table implementation, compiled per entry width by the
- * file that includes it (zsettab8.c, 8 byte handles). The including file
+/* This file is the table implementation, compiled once per entry width by
+ * zsettab5.c (5 byte handles) and zsettab8.c (8 byte). The including file
  * defines ZT_W; the public names come from ZT_NAME() (zsettab_names.h).
- * Entries are opaque uint64_t handles; the table stores ZT_W bytes of each. */
-#if !defined(ZT_W) || ZT_W != 8
-#error "define ZT_W (8) before including zsettab_impl.h"
+ * Entries are opaque uint64_t handles; the table stores the low ZT_W bytes of
+ * each. */
+#if !defined(ZT_W) || (ZT_W != 5 && ZT_W != 8)
+#error "define ZT_W (5 or 8) before including zsettab_impl.h"
 #endif
 #include "fmacros.h"
 #include "config.h"
@@ -50,7 +51,11 @@
 #define ZT_SSE2 1
 #endif
 
+#if ZT_W == 5
+#define SLOTS 10
+#else
 #define SLOTS 6
+#endif
 #define SLOT_BITS_MASK ((1u << (2 * SLOTS)) - 1)
 #define EVEN_BITS (0x555555u & SLOT_BITS_MASK)
 typedef ZT_HANDLE zt_h;
@@ -65,10 +70,34 @@ typedef ZT_HANDLE zt_h;
 #define FINE_REHASH_STEPS 4 /* rehash steps (home buckets) per operation above FINE_FROM_SC */
 #define MAX_SC 84
 
-/* Fill (percent of the slots) at which a table grows; 85 measured best for memory with the fine size
- * classes. */
+/* Fill (percent of the slots) at which a table grows. The 5 byte width (10 slots per bucket) overflows
+ * more at the same fill, so it grows earlier; 80 measured best for memory with the fine size classes. */
+#if ZT_W == 5
+#define FILL_HIGH_PERCENT 80
+#else
 #define FILL_HIGH_PERCENT 85
+#endif
 
+#if ZT_W == 5
+/* 4 B meta, 10 fragments, 10 x 5 B entries (low 40 bits of the handle). */
+typedef struct bucket {
+    uint32_t meta;
+    uint8_t frag[SLOTS];
+    uint8_t ent5[SLOTS * 5];
+} bucket;
+static inline zt_h entGet5(const bucket *b, int k) {
+    uint32_t lo;
+    memcpy(&lo, b->ent5 + 5 * k, 4);
+    return (zt_h)lo | ((zt_h)b->ent5[5 * k + 4] << 32);
+}
+static inline void entSet5(bucket *b, int k, zt_h v) {
+    uint32_t lo = (uint32_t)v;
+    memcpy(b->ent5 + 5 * k, &lo, 4);
+    b->ent5[5 * k + 4] = (uint8_t)(v >> 32);
+}
+#define ENT_GET(b, k) entGet5((b), (k))
+#define ENT_SET(b, k, v) entSet5((b), (k), (v))
+#else
 /* 4 B meta, 6 fragments, 6 B padding, 6 x 8 B entries. */
 typedef struct bucket {
     uint32_t meta;
@@ -78,6 +107,7 @@ typedef struct bucket {
 } bucket;
 #define ENT_GET(b, k) ((b)->ent[k])
 #define ENT_SET(b, k, v) ((b)->ent[k] = (v))
+#endif
 
 _Static_assert(sizeof(bucket) == 64, "bucket must be one cache line");
 
@@ -105,6 +135,7 @@ struct ZT_T {
     long rehash_idx;  /* -1 when not rehashing; else next home bucket of t[0] to move to t[1] */
     int pause_rehash; /* > 0: no incremental rehash steps (a background reader holds entries) */
     int pause_shrink; /* > 0: deletes start no shrink (a command deleting many entries holds it) */
+    bool scan_stop;   /* ScanStop was called inside a running Scan: emit nothing more, read no record */
 };
 
 /* ---------- sizes ---------- */
@@ -390,25 +421,25 @@ static void tableRemoveRef(ztable *prim, uint64_t hash, const slotRef *r) {
  * out a second time (a duplicate, allowed by SCAN). A callback may delete several entries, so the
  * index is clamped to the new size after each call; entries a callback adds go to the end and are not
  * reached. */
-static inline void tableEmitWindow(const ztable *tb, uint32_t i, ZT_SCANFN fn, void *privdata) {
+static inline void tableEmitWindow(const ZT_T *t, const ztable *tb, uint32_t i, ZT_SCANFN fn, void *privdata) {
     const bucket *home = &tb->b[i];
     unsigned m = codeMask(home, 1);
-    while (m) {
+    while (m && !t->scan_stop) {
         int k = __builtin_ctz(m) >> 1;
         m &= m - 1;
         if (slotCode(home, k) == 1) fn(privdata, ENT_GET(home, k));
     }
-    for (unsigned d = 1; d <= 2; d++) {
+    for (unsigned d = 1; d <= 2 && !t->scan_stop; d++) {
         if (!(d == 1 ? over1(home) : over2(home))) continue;
         const bucket *b = home + d;
         m = codeMask(b, d + 1);
-        while (m) {
+        while (m && !t->scan_stop) {
             int k = __builtin_ctz(m) >> 1;
             m &= m - 1;
             if (slotCode(b, k) == d + 1) fn(privdata, ENT_GET(b, k));
         }
     }
-    for (uint32_t s = tb->nstash; s > 0;) {
+    for (uint32_t s = tb->nstash; s > 0 && !t->scan_stop;) {
         s--;
         if (homeIndex(tb, tb->stash[s].hash) == i) fn(privdata, tb->stash[s].handle);
         if (s > tb->nstash) s = tb->nstash;
@@ -425,6 +456,7 @@ typedef struct spillFilter {
 
 static void spillFilterFn(void *p, zt_h handle) {
     spillFilter *f = p;
+    if (f->t->scan_stop) return; /* the record behind the handle may be gone */
     uint64_t hash = f->t->type->hashHandle(f->t->ctx, handle);
     if (homeIndex(f->prim, hash) == f->home) f->fn(f->privdata, handle);
 }
@@ -435,13 +467,13 @@ static void tableEmitSpill(ZT_T *t, const ztable *prim, uint32_t i, ZT_SCANFN fn
     spillFilter f = {t, prim, i, fn, privdata};
     uint64_t first = bucketStart(prim->nb, i), last = bucketStart(prim->nb, (uint64_t)i + 1) - 1;
     uint32_t j0 = (uint32_t)((first * sp->nb) >> 32), j1 = (uint32_t)((last * sp->nb) >> 32);
-    for (uint32_t j = j0; j <= j1; j++) tableEmitWindow(sp, j, spillFilterFn, &f);
+    for (uint32_t j = j0; j <= j1 && !t->scan_stop; j++) tableEmitWindow(t, sp, j, spillFilterFn, &f);
 }
 
 /* Calls fn for all entries whose home is bucket i. */
 static inline void tableEmitHome(ZT_T *t, ztable *tb, uint32_t i, ZT_SCANFN fn, void *privdata) {
-    tableEmitWindow(tb, i, fn, privdata);
-    if (tb->spill && spillCount(&tb->b[i]) > 0) tableEmitSpill(t, tb, i, fn, privdata);
+    tableEmitWindow(t, tb, i, fn, privdata);
+    if (tb->spill && spillCount(&tb->b[i]) > 0 && !t->scan_stop) tableEmitSpill(t, tb, i, fn, privdata);
 }
 
 /* ---------- resize and rehash ---------- */
@@ -743,6 +775,21 @@ void ZT_NAME(ResumeRehashing)(ZT_T *t) {
     ZT_NAME(ResumeAutoShrink)(t);
 }
 
+int ZT_NAME(RehashPaused)(const ZT_T *t) {
+    return t->pause_rehash;
+}
+
+int ZT_NAME(ShrinkPaused)(const ZT_T *t) {
+    return t->pause_shrink;
+}
+
+/* Sets both pause counts directly. Used when a table is rebuilt (WIN5 -> PTR8): the new table must
+ * carry the pauses the old one held, so the matching resume still finds them. */
+void ZT_NAME(RestorePauseState)(ZT_T *t, int rehash, int shrink) {
+    t->pause_rehash = rehash;
+    t->pause_shrink = shrink;
+}
+
 bool ZT_NAME(IsRehashing)(const ZT_T *t) {
     return isRehashing(t);
 }
@@ -1014,6 +1061,7 @@ typedef struct rangeFilter {
 
 static void rangeFilterFn(void *p, zt_h handle) {
     rangeFilter *f = p;
+    if (f->t->scan_stop) return; /* the record behind the handle may be gone */
     uint64_t pos = (uint32_t)f->t->type->hashHandle(f->t->ctx, handle);
     if (pos >= f->lo && pos < f->hi) f->fn(f->privdata, handle);
 }
@@ -1023,7 +1071,8 @@ static void rangeFilterFn(void *p, zt_h handle) {
  * tables. With one table the range is exactly one home bucket. With two tables
  * (rehash) the bucket ranges of the two tables do not line up, so the wide
  * bucket is emitted through a hash filter; without the filter its entries came
- * out once per narrow bucket it overlaps (2-3 times). The filter also covers a
+ * out once per narrow bucket it overlaps (2-3 times), and a WIN5 -> PTR8
+ * rebuild built on this scan hit its size assert. The filter also covers a
  * cursor from a table layout that has gone (a rehash that finished between two
  * calls): an entry present for the whole scan comes out exactly once, an entry
  * added or deleted during the scan at most once, because every entry has one
@@ -1035,6 +1084,7 @@ uint64_t ZT_NAME(Scan)(ZT_T *t, uint64_t cursor, ZT_SCANFN fn, void *privdata) {
     uint64_t c = (uint32_t)cursor;
     uint64_t next = (uint64_t)1 << 32;
     if (ZT_NAME(Size)(t) == 0) return 0;
+    t->scan_stop = false;
     uint32_t idx[2];
     uint64_t start[2];
     bool present[2];
@@ -1061,7 +1111,42 @@ uint64_t ZT_NAME(Scan)(ZT_T *t, uint64_t cursor, ZT_SCANFN fn, void *privdata) {
             tableEmitHome(t, tb, idx[ti], rangeFilterFn, &f);
         }
     }
+    t->scan_stop = false;
     return next >= ((uint64_t)1 << 32) ? 0 : next;
+}
+
+/* Called from inside a Scan callback (through the owner of the table): the running Scan emits no more
+ * entries and reads no more records, and returns a cursor the caller must not use. The owner uses it
+ * when it replaced this table under the scan (the entries may now point at records that moved) and
+ * restarts the call on the new table. */
+void ZT_NAME(ScanStop)(ZT_T *t) {
+    t->scan_stop = true;
+}
+
+/* Every live slot of tb and its stash, then the same for its spill table. */
+static void tableForEach(const ztable *tb, ZT_SCANFN fn, void *privdata) {
+    if (tb->b) {
+        for (uint32_t j = 0; j < tb->nb + 2; j++) {
+            const bucket *b = &tb->b[j];
+            unsigned occupied = (b->meta | (b->meta >> 1)) & EVEN_BITS;
+            while (occupied) {
+                int k = __builtin_ctz(occupied) >> 1;
+                occupied &= occupied - 1;
+                fn(privdata, ENT_GET(b, k));
+            }
+        }
+    }
+    for (uint32_t s = 0; s < tb->nstash; s++) fn(privdata, tb->stash[s].handle);
+    if (tb->spill) tableForEach(tb->spill, fn, privdata);
+}
+
+/* Unlike Scan, this reads no record: the WIN5 -> PTR8 rebuild runs while some
+ * records are being moved and their old bytes may be gone. The buckets of the
+ * old table below rehash_idx are empty, so a plain walk of both tables visits
+ * each entry exactly once. */
+void ZT_NAME(ForEach)(ZT_T *t, ZT_SCANFN fn, void *privdata) {
+    tableForEach(&t->t[0], fn, privdata);
+    tableForEach(&t->t[1], fn, privdata);
 }
 
 /* Picks an entry from the buckets of tb (not its spill table) by sampling runs of home buckets. */

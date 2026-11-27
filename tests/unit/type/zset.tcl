@@ -3525,15 +3525,15 @@ start_server {config "minimal.conf" tags {"zset" "external:skip"} overrides {io-
 }
 
 start_server [list overrides [list save ""] tags {"zset needs:debug external:skip"}] {
-    # btree zsets keep their members in the compact zset table (zset_table.c),
-    # not in the generic hashtable, so the hashtable resize tests are replaced
-    # by these.
+    # btree zsets keep their members in the compact zset table
+    # (zset_table.c: WIN5 or PTR8 entries), not in the generic hashtable, so
+    # the hashtable resize tests are replaced by these.
     proc zset_table_stats {key} {
         set s [r debug htstats-key $key full]
-        if {![regexp {(\d+) entries, (\d+) buckets, (\d+) bytes, rehashing (yes|no)} $s -> n b bytes reh]} {
+        if {![regexp {format (WIN5|PTR8), (\d+) entries, (\d+) buckets, (\d+) bytes, (\d+) windows in use, rehashing (yes|no)} $s -> fmt n b bytes w reh]} {
             fail "unexpected htstats-key output: $s"
         }
-        return [list $n $b $reh]
+        return [list $fmt $n $b $reh]
     }
 
     proc zset_table_settle {key member} {
@@ -3545,7 +3545,7 @@ start_server [list overrides [list save ""] tags {"zset needs:debug external:ski
             r zadd $key 0 settle-member
             r zrem $key settle-member
             for {set i 0} {$i < 300} {incr i} { r zscore $key $member }
-            lassign [zset_table_stats $key] n b reh
+            lassign [zset_table_stats $key] fmt n b reh
             if {$reh eq "no"} break
         }
     }
@@ -3557,7 +3557,7 @@ start_server [list overrides [list save ""] tags {"zset needs:debug external:ski
             lappend elements $i $i
         }
         r zadd myzset {*}$elements
-        lassign [zset_table_stats myzset] n big reh
+        lassign [zset_table_stats myzset] fmt n big reh
         assert_equal 20000 $n
         assert_morethan $big 1000
 
@@ -3565,7 +3565,7 @@ start_server [list overrides [list save ""] tags {"zset needs:debug external:ski
         assert_equal 1 [r zcard myzset]
         assert_encoding btree myzset
         zset_table_settle myzset 0
-        lassign [zset_table_stats myzset] n small reh
+        lassign [zset_table_stats myzset] fmt n small reh
         assert_equal 1 $n
         assert_equal no $reh
         assert_lessthan $small [expr {$big / 16}]
@@ -3574,7 +3574,7 @@ start_server [list overrides [list save ""] tags {"zset needs:debug external:ski
         for {set i 1} {$i < 2000} {incr i} {
             r zadd myzset $i $i
         }
-        lassign [zset_table_stats myzset] n b reh
+        lassign [zset_table_stats myzset] fmt n b reh
         assert_equal 2000 $n
         for {set i 0} {$i < 2000} {incr i} {
             assert_equal $i [r zscore myzset $i]
@@ -3608,7 +3608,8 @@ start_server [list overrides [list save ""] tags {"zset needs:debug external:ski
             }
             r zadd myzset {*}$elements
             assert_equal 20000 [r zcard myzset]
-            lassign [zset_table_stats myzset] n b reh
+            lassign [zset_table_stats myzset] fmt n b reh
+            assert {$fmt eq "WIN5" || $fmt eq "PTR8"}
             r zremrangebyrank myzset 1 -1
             assert_equal 1 [r zcard myzset]
             for {set i 1} {$i < 5000} {incr i} {
@@ -3626,7 +3627,7 @@ start_server [list overrides [list save ""] tags {"zset needs:debug external:ski
     proc zset_grow_into_rehash {key from} {
         for {set i $from} {$i < $from + 5000} {incr i} {
             r zadd $key $i "member:$i"
-            lassign [zset_table_stats $key] n b reh
+            lassign [zset_table_stats $key] fmt n b reh
             if {$reh eq "yes"} { return [expr {$i + 1}] }
         }
         return 0
@@ -3661,7 +3662,7 @@ start_server [list overrides [list save ""] tags {"zset needs:debug external:ski
             set seen [zset_scan_counts myzset 10 {}]
             assert_equal $n [dict size $seen]
             dict for {m c} $seen { assert_equal 1 $c }
-            lassign [zset_table_stats myzset] n2 b reh
+            lassign [zset_table_stats myzset] fmt n2 b reh
             assert_equal yes $reh
             # The rehash moves on between the calls (ZSCORE steps it) and
             # finishes during the scan.

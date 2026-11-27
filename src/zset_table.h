@@ -7,10 +7,24 @@
 /* Member -> record table of a btree-encoded sorted set.
  *
  * The records ([8 B score][member]) live inside the leaves of the ordered
- * index; this table maps a member to its record. It is a compact zsettab
- * (zsettab.h) with 8 byte entries, the record pointer as is, 6 per 64 B
- * bucket. Every record move in the index is reported to this table (moved
- * hooks), which rewrites the entry. */
+ * index; this table maps a member to its record. It is a compact zsettab with
+ * one of two entry formats, chosen per table:
+ *
+ *   WIN5  5 byte entries, 10 per 64 B bucket. An entry is a window index
+ *         (6 bits) and the low 30 bits of the record address. The process
+ *         keeps one table of up to 64 window bases (1 GB aligned, address
+ *         >> 30). Used only when the record address has bits 48..63 zero and
+ *         its window is in (or fits into) the window table. No pointer bits
+ *         are used as tags: the entry holds address bits only.
+ *   PTR8  8 byte entries (the record pointer as is), 6 per bucket. The
+ *         fallback: chosen at creation when a test forces it
+ *         (zsetTableSetForcePtr8) or the allocator returns pointers with high
+ *         bits set (for example tagged pointers), and taken by a whole-table
+ *         rebuild when a WIN5 table meets an address it cannot encode.
+ *
+ * Every record move in the index is reported to this table (moved hooks),
+ * which rewrites the entry. The tagged table pointer (bit 0 set = PTR8) uses
+ * only a low bit freed by the 16 B alignment of the table struct. */
 
 #ifndef ZSET_TABLE_H
 #define ZSET_TABLE_H
@@ -30,6 +44,7 @@ void zsetTableRelease(zsetTable *t);
 size_t zsetTableSize(const zsetTable *t);
 size_t zsetTableMemUsage(const zsetTable *t);
 size_t zsetTableBuckets(const zsetTable *t);
+bool zsetTableIsPtr8(const zsetTable *t);
 bool zsetTableIsRehashing(const zsetTable *t);
 void zsetTableExpand(struct zset *zs, size_t n);
 /* The record of a member, or NULL. */
@@ -46,11 +61,14 @@ void zsetTableDeleteItem(struct zset *zs, const OrderedIndexItem *item);
 /* Moved hooks for the ordered index (privdata = the zset). */
 void zsetTableMoved(const OrderedIndexItem *old_item, const OrderedIndexItem *new_item, void *privdata);
 void zsetTableMovedBatch(const OrderedIndexItem *const *old_items, const OrderedIndexItem *const *new_items, int n, void *privdata);
-/* Stable-cursor scan (ZSCAN, module ScanKey), see zsettab8Scan in zsettab_decl.h for the contract: a
+/* Stable-cursor scan (ZSCAN, module ScanKey), see zsettabXScan in zsettab_decl.h for the contract: a
  * member present for the whole scan is returned exactly once, a member added or deleted during the
- * scan at most once. The rehash is paused for the call (as hashtableScan does), so the callback may
- * delete or update members of zs; deleting the current member is safe (a resize the callback starts
- * only allocates the new table). It must not delete the key. */
+ * scan at most once. One exception: a callback that adds members can rebuild a WIN5 table as PTR8;
+ * the call then runs again on the new table and the members it emitted before the rebuild come out
+ * twice (zsetTableScan), a duplicate, which SCAN allows. The rehash is paused for the call (as
+ * hashtableScan does), so the callback may delete or update members of zs; deleting the current
+ * member is safe (a resize the callback starts only allocates the new table). It must not delete
+ * the key. */
 typedef void (*zsetTableScanFn)(void *privdata, const OrderedIndexItem *item);
 unsigned long zsetTableScan(struct zset *zs, unsigned long cursor, zsetTableScanFn fn, void *privdata);
 bool zsetTableFairRandom(zsetTable *t, OrderedIndexItem **item);
@@ -59,7 +77,7 @@ void zsetTableDefrag(struct zset *zs, void *(*defragfn)(void *));
 void zsetTablePauseRehashing(zsetTable *t);
 void zsetTableResumeRehashing(zsetTable *t);
 /* Around a loop of many deletes: no shrink starts until the resume, which runs one shrink check
- * (as hashtablePauseAutoShrink). */
+ * (as hashtablePauseAutoShrink). The table may be rebuilt as PTR8 in between, so pass the zset. */
 void zsetTablePauseAutoShrink(struct zset *zs);
 void zsetTableResumeAutoShrink(struct zset *zs);
 /* Runs incremental rehash steps; true while a rehash is still running. */
@@ -67,9 +85,20 @@ bool zsetTableRehashSteps(zsetTable *t, int steps);
 /* Table entries rewritten because their record moved (process wide, INFO
  * stats zset_index_moves). */
 extern long long zset_table_rewrites;
+/* DEBUG HTSTATS-KEY: number of 1 GB windows in use by WIN5 entries (process
+ * wide). */
+int zsetTableWindowsUsed(void);
 
 /* ---- Test hooks (unit tests only) ---- */
 /* Bucket and entry check against the records. */
 bool zsetTableValidate(zsetTable *t);
+/* Force the PTR8 format for tables created from now on (1), back to the
+ * default (0). Returns the previous setting. */
+int zsetTableSetForcePtr8(int force);
+/* Rebuild a WIN5 table as PTR8 now. */
+void zsetTableConvertToPtr8(struct zset *zs);
+/* The n-th encode of a new WIN5 handle from now on fails (as if a 65th window
+ * were needed), which makes that table rebuild as PTR8. 0 = off. */
+void zsetTableFailNewEncodeAfter(long n);
 
 #endif

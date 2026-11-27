@@ -31,6 +31,10 @@ void ZT_NAME(ResumeRehashing)(ZT_T *t);
  * of many deletes (ZREM, ZREMRANGEBY*, ZPOP*), as hashtablePauseAutoShrink. */
 void ZT_NAME(PauseAutoShrink)(ZT_T *t);
 void ZT_NAME(ResumeAutoShrink)(ZT_T *t);
+/* The pause counts (0 = not paused), and a direct set for a rebuilt table. */
+int ZT_NAME(RehashPaused)(const ZT_T *t);
+int ZT_NAME(ShrinkPaused)(const ZT_T *t);
+void ZT_NAME(RestorePauseState)(ZT_T *t, int rehash, int shrink);
 /* Does up to 'steps' bucket moves of an incremental rehash. Returns true if one is still running. */
 bool ZT_NAME(RehashSteps)(ZT_T *t, int steps);
 /* Makes room for 'n' entries in total without further resizes. */
@@ -70,6 +74,13 @@ typedef void (*ZT_SCANFN)(void *privdata, ZT_HANDLE handle);
  * While two tables are live, the callback may be called with a hash computed from the handle
  * (type->hashHandle), so the records must be readable. */
 uint64_t ZT_NAME(Scan)(ZT_T *t, uint64_t cursor, ZT_SCANFN fn, void *privdata);
+/* From a Scan callback: the running Scan emits nothing more and reads no record (the owner replaced the
+ * table under the scan); its return value is then meaningless and the owner restarts the cursor elsewhere. */
+void ZT_NAME(ScanStop)(ZT_T *t);
+/* Calls fn once for every entry (both tables while rehashing, spill tables and
+ * stashes included), in no particular order. Reads no record. The callback
+ * must not change the table. */
+void ZT_NAME(ForEach)(ZT_T *t, ZT_SCANFN fn, void *privdata);
 /* A random entry, each with about the same probability. */
 bool ZT_NAME(FairRandom)(ZT_T *t, ZT_HANDLE *handle);
 /* Reallocates the bucket arrays through defragfn (which returns NULL to keep

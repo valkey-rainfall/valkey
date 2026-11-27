@@ -741,7 +741,8 @@ void zsetConvert(robj *zobj, int encoding) {
 
 /* Items are embedded in the ordered index and move on index changes; the
  * table entry of a moved item follows it (zset_table.c: one call per record,
- * or one per rebuilt leaf). */
+ * or one per rebuilt leaf). The hook gets the zset, so the table may change
+ * format (WIN5 -> PTR8) inside it. */
 
 /* (Re)attach the moved-item hooks. Call after creating the zset and after the
  * zset struct is relocated (defrag). */

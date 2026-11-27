@@ -1047,9 +1047,9 @@ void debugCommand(client *c) {
         case OBJ_ENCODING_BTREE: {
             zset *zs = objectGetVal(o);
             char buf[512];
-            int len = snprintf(buf, sizeof(buf), "zset table: %zu entries, %zu buckets, %zu bytes, rehashing %s\n",
-                               zsetTableSize(zs->tab), zsetTableBuckets(zs->tab), zsetTableMemUsage(zs->tab),
-                               zsetTableIsRehashing(zs->tab) ? "yes" : "no");
+            int len = snprintf(buf, sizeof(buf), "zset table: format %s, %zu entries, %zu buckets, %zu bytes, %d windows in use, rehashing %s\n",
+                               zsetTableIsPtr8(zs->tab) ? "PTR8" : "WIN5", zsetTableSize(zs->tab), zsetTableBuckets(zs->tab),
+                               zsetTableMemUsage(zs->tab), zsetTableWindowsUsed(), zsetTableIsRehashing(zs->tab) ? "yes" : "no");
             /* Process-wide record move counters by reason (INFO has the total, zset_index_moves). */
             len += snprintf(buf + len, sizeof(buf) - len,
                             "record moves: heap %lld, grow %lld, shrink %lld, split %lld, leafcompact %lld, defrag %lld, fit %lld, replace %lld\n",
