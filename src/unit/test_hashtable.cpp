@@ -1728,6 +1728,12 @@ TEST_F(HashtableTest, scan_no_shrink_during_callback) {
     /* Verify that shrink doesn't start during a scan callback even when the
      * fill factor drops below the threshold. */
     hashtableType type = {};
+    /* The scan below reads bucket 0 only, so the callback runs only if that
+     * bucket holds an entry. With the random seed that earlier tests set,
+     * bucket 0 of a 5000 entry table (1024 buckets) is empty in about 0.75%
+     * of the runs. A fixed seed makes the bucket contents the same every run. */
+    uint8_t hashseed[16] = {0};
+    hashtableSetHashFunctionSeed(hashseed);
     hashtable *ht = hashtableCreate(&type);
 
     populateSequential(ht, 5000);
