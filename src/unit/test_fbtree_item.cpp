@@ -24,6 +24,7 @@ extern bool accurate;
 
 namespace {
 
+#ifdef FBTREE_SCORE_CODEC_COMPACT
 /* Exact comparisons on purpose: the codec must keep the double bit for bit. */
 static bool isZero(double d) {
     return std::fpclassify(d) == FP_ZERO;
@@ -45,6 +46,7 @@ static double fromSortable(uint64_t x) {
     memcpy(&d, &b, 8);
     return d;
 }
+#endif
 
 /* xorshift64, fixed seed: the same values in every run. */
 static uint64_t rng_state = 88172645463325252ULL;
@@ -55,6 +57,7 @@ static uint64_t rnd(void) {
     return rng_state;
 }
 
+#ifdef FBTREE_SCORE_CODEC_COMPACT
 /* Encodes x in the compact, raw and raw-with-tag forms and checks that each
  * decodes to x with the length the codec reports; then builds a record with
  * the key [x][abcde] and reads it back. Returns the compact field length. */
@@ -155,8 +158,12 @@ TEST(FbtreeItemTest, score_codec_keeps_order) {
     }
 }
 
+#endif /* FBTREE_SCORE_CODEC_COMPACT */
+
 /* Every key length 0..40 with every first byte (the tag byte values among
- * them) in the three record modes reads back the same key. */
+ * them) in the three record modes reads back the same key. With the raw
+ * codec the stored bytes are the key bytes, so the record size is the header
+ * plus the key length. */
 TEST(FbtreeItemTest, record_roundtrip_all_first_bytes) {
     for (int kl = 0; kl <= 40; kl++) {
         for (int b0 = 0; b0 < 256; b0++) {
@@ -166,6 +173,12 @@ TEST(FbtreeItemTest, record_roundtrip_all_first_bytes) {
                 size_t rs = fbtreeItemEncodeRec(rec, k, kl, NULL, mode);
                 const char *h = rec + fbtreeItemHdrForKey(kl);
                 ASSERT_EQ(fbtreeItemRecordSize(h), rs) << "keylen " << kl << " b0 " << b0 << " mode " << mode;
+#ifndef FBTREE_SCORE_CODEC_COMPACT
+                ASSERT_EQ(rs, fbtreeItemHdrForKey(kl) + (size_t)kl);
+                if (kl >= 8) {
+                    ASSERT_EQ(fbtreeItemSortable(h), fbtLoadBE8(k));
+                }
+#endif
                 size_t l2;
                 const char *kp = fbtreeItemKeyBuf(h, &l2, kb);
                 ASSERT_EQ(l2, (size_t)kl) << "keylen " << kl << " b0 " << b0 << " mode " << mode;

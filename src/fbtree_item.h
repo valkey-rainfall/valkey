@@ -14,6 +14,15 @@
  *                                    conservative pointer scan (LeakSanitizer)
  *                                    sees it; the record is always 17 B
  *
+ * The stored bytes of a record are its key bytes. This is the only record
+ * codec built by default (the raw codec): [8 B sortable score][member].
+ *
+ * Compile-time option, for the encoding experiments only and off in this
+ * series: -DFBTREE_SCORE_CODEC_COMPACT selects a codec with a compact score
+ * field. The code of that codec sits between #ifdef lines; the callers use
+ * only the record functions of this file. The rest of this comment describes
+ * that codec.
+ *
  * Data of a key with keylen >= 8 is [score field][member, keylen - 8 bytes].
  * The score field is 8 raw bytes (the big-endian sortable form) unless its
  * first byte b0 is a tag byte (0xF0..0xFF or 0x00..0x0F, magnitudes of 2^769
@@ -59,7 +68,8 @@
 static_assert(FBTREE_EMBED_MAX_KEY >= FBTREE_ITEM_SHORT_MAX_KEY && FBTREE_EMBED_MAX_KEY < FBTREE_ITEM_ESC,
               "embed limit must fit the length byte");
 
-/* Largest record: 2 B header, 1 B raw tag, 8 B score, member. */
+/* Largest record: 2 B header, 8 B score, member (+1 B raw tag with the compact
+ * codec; the buffers keep that slack in both builds). */
 #define FBTREE_ITEM_MAX_RECORD (2 + 1 + FBTREE_EMBED_MAX_KEY)
 /* An escape record: 2 B header, then 15 B that hold the 8 B pointer at the
  * 8-aligned offset (0..7 from the handle). */
@@ -142,6 +152,7 @@ static inline void fbtStoreBE8(char *p, uint64_t v) {
     memcpy(p, &v, 8);
 }
 
+#ifdef FBTREE_SCORE_CODEC_COMPACT
 /* b0 is a tag byte (compact or raw-tag field) iff this is true. */
 static inline int fbtIsTag(unsigned char b0) {
     return (unsigned char)(b0 + 0x10) < 0x20;
@@ -251,6 +262,7 @@ static inline size_t fbtFieldEncode(char *out, uint64_t x, int compact, int keep
     fbtStoreBE8(out, x);
     return 8;
 }
+#endif /* FBTREE_SCORE_CODEC_COMPACT */
 
 /* ---- record access ---- */
 
@@ -263,8 +275,13 @@ static inline size_t fbtItemKeyLen(const char *item) {
 /* Bytes of data after the header of an embedded record (keylen minus 8 plus
  * the score field, or keylen for a key shorter than 8). */
 static inline size_t fbtItemDataLen(const char *item, size_t kl) {
+#ifdef FBTREE_SCORE_CODEC_COMPACT
     if (kl < FBTREE_SCORE_BYTES) return kl;
     return fbtFieldLen(item) + (kl - FBTREE_SCORE_BYTES);
+#else
+    (void)item;
+    return kl; /* the stored bytes are the key bytes */
+#endif
 }
 
 /* Start of the member bytes and their length. For the zset only (keylen >= 8). */
@@ -283,12 +300,20 @@ static inline const char *fbtreeItemMember(const char *item, size_t *len) {
         kl = l;
     }
     *len = kl - FBTREE_SCORE_BYTES;
+#ifdef FBTREE_SCORE_CODEC_COMPACT
     return item + fbtFieldLen(item);
+#else
+    return item + FBTREE_SCORE_BYTES;
+#endif
 }
 /* Sortable score (host order) of a zset record (keylen >= 8). */
 static inline uint64_t fbtreeItemSortable(const char *item) {
     if (!fbtreeItemIsShort(item) && (unsigned char)item[-2] == FBTREE_ITEM_ESC) return fbtLoadBE8(fbtreeItemEscapeSds(item));
+#ifdef FBTREE_SCORE_CODEC_COMPACT
     return fbtFieldDecode(item);
+#else
+    return fbtLoadBE8(item);
+#endif
 }
 
 static inline double fbtSortableToDouble(uint64_t x) {
@@ -299,12 +324,14 @@ static inline double fbtSortableToDouble(uint64_t x) {
 }
 /* Score of a zset record as a double. Integer forms convert directly. */
 static inline double fbtreeItemScore(const char *item) {
+#ifdef FBTREE_SCORE_CODEC_COMPACT
     unsigned char f = (unsigned char)item[-1];
     if (__builtin_expect((f & 7) == FBTREE_ITEM_TYPE_SHORT || (unsigned char)item[-2] != FBTREE_ITEM_ESC, 1)) {
         unsigned char t = (unsigned char)((unsigned char)item[0] + 0x10);
         if (t < 8) return (double)fbtLoadBEn(item + 1, t);
         if (t >= 17 && t < 24) return -(double)fbtLoadBEn(item + 1, t - 16);
     }
+#endif
     return fbtSortableToDouble(fbtreeItemSortable(item));
 }
 
@@ -330,11 +357,16 @@ static inline const char *fbtreeItemKeyBuf(const char *item, size_t *len, char *
         }
     }
     *len = kl;
+#ifdef FBTREE_SCORE_CODEC_COMPACT
     if (__builtin_expect(!fbtIsTag((unsigned char)item[0]), 1)) return item;
     size_t fl = fbtFieldLen(item);
     fbtStoreBE8(buf, fbtFieldDecode(item));
     memcpy(buf + FBTREE_SCORE_BYTES, item + fl, kl - FBTREE_SCORE_BYTES);
     return buf;
+#else
+    (void)buf; /* the stored bytes are the key bytes: no decode buffer */
+    return item;
+#endif
 }
 
 /* Start of the record (header included) and its size in bytes. */
@@ -375,15 +407,20 @@ static inline size_t fbtreeItemEncodeRec(char *rec, const char *key, size_t keyl
         rec[1] = (char)FBTREE_ITEM_TYPE_LONG;
     }
     char *d = rec + hdr;
+#ifdef FBTREE_SCORE_CODEC_COMPACT
     if (keylen < FBTREE_SCORE_BYTES) {
         memcpy(d, key, keylen);
         return hdr + keylen;
     }
     uint64_t x = fbtLoadBE8(key);
-    /* struct-only variant: the compact integer form is never written. */
-    size_t fl = fbtFieldEncode(d, x, 0, mode == 2);
+    size_t fl = fbtFieldEncode(d, x, mode == 1, mode == 2);
     memcpy(d + fl, key + FBTREE_SCORE_BYTES, keylen - FBTREE_SCORE_BYTES);
     return hdr + fl + (keylen - FBTREE_SCORE_BYTES);
+#else
+    (void)mode; /* the stored bytes are the key bytes in every mode */
+    memcpy(d, key, keylen);
+    return hdr + keylen;
+#endif
 }
 
 #endif /* FBTREE_ITEM_H */

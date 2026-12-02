@@ -171,7 +171,11 @@ void orderedIndexItemSetScore(OrderedIndexItem *item, double score) {
     uint64_t sortable = scoreToSortable(score);
     /* Only detached items are rewritten in place: they keep the raw form. */
     const char *it = (const char *)item;
+#ifdef FBTREE_SCORE_CODEC_COMPACT
     char *dst = fbtreeItemIsEscape(it) ? fbtreeItemEscapeSds(it) : (char *)it + 1;
+#else
+    char *dst = fbtreeItemIsEscape(it) ? fbtreeItemEscapeSds(it) : (char *)it;
+#endif
     memcpy(dst, &sortable, SCORE_SIZE);
 }
 

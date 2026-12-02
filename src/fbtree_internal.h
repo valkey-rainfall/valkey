@@ -204,6 +204,7 @@ static inline int recCmpKey(rec_t a, fbKey b) {
         if (l == FBTREE_ITEM_ESC) return fbtRecCmpKeySlow(a, b);
         kl = l;
     }
+#ifdef FBTREE_SCORE_CODEC_COMPACT
     /* A raw score field (first byte is no tag) leaves the key contiguous. */
     if (__builtin_expect(!fbtIsTag((unsigned char)a[0]), 1)) return keyCmp((fbKey){a, kl}, b);
     if (kl >= FBTREE_SCORE_BYTES && b.len >= FBTREE_SCORE_BYTES) {
@@ -213,6 +214,9 @@ static inline int recCmpKey(rec_t a, fbKey b) {
                       (fbKey){b.p + FBTREE_SCORE_BYTES, b.len - FBTREE_SCORE_BYTES});
     }
     return fbtRecCmpKeySlow(a, b);
+#else
+    return keyCmp((fbKey){a, kl}, b); /* the stored bytes are the key bytes */
+#endif
 }
 static inline int recCmpRec(rec_t a, rec_t b) {
     char bb[FBTREE_ITEM_KEYBUF];

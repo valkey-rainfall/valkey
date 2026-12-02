@@ -39,12 +39,16 @@ __attribute__((noinline)) int fbtRecCmpKeySlow(rec_t a, fbKey b) {
         const char *ap = fbtreeItemKeyBuf(a, &alen, kbuf);
         return keyCmp((fbKey){ap, alen}, b);
     }
+#ifdef FBTREE_SCORE_CODEC_COMPACT
     char sc[8];
     fbtStoreBE8(sc, fbtFieldDecode(a));
     int c = memcmp(sc, b.p, FBTREE_SCORE_BYTES);
     if (c) return c;
     return keyCmp((fbKey){a + fbtFieldLen(a), kl - FBTREE_SCORE_BYTES},
                   (fbKey){b.p + FBTREE_SCORE_BYTES, b.len - FBTREE_SCORE_BYTES});
+#else
+    return keyCmp((fbKey){a, kl}, b);
+#endif
 }
 
 /* A key about to be inserted. esc != NULL iff the key is long (escaped): then
@@ -1805,9 +1809,13 @@ FBT_HOT_ALIGN void fbtreeSeekToRank(fbtreeIterator *iterator, unsigned long rank
  * in the zset use; shorter keys (tests) compare as zero-padded. */
 static inline int recCmpScore(rec_t r, const char *score) {
     if (!fbtreeItemIsEscape(r) && fbtItemKeyLen(r) >= SCORE_SIZE) {
+#ifdef FBTREE_SCORE_CODEC_COMPACT
         if (!fbtIsTag((unsigned char)r[0])) return memcmp(r, score, SCORE_SIZE);
         uint64_t x = fbtFieldDecode(r), y = fbtLoadBE8(score);
         return x < y ? -1 : (x > y ? 1 : 0);
+#else
+        return memcmp(r, score, SCORE_SIZE);
+#endif
     }
     char kb[FBTREE_ITEM_KEYBUF];
     fbKey k = recKeyB(r, kb);
