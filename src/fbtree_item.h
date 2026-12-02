@@ -380,7 +380,8 @@ static inline size_t fbtreeItemEncodeRec(char *rec, const char *key, size_t keyl
         return hdr + keylen;
     }
     uint64_t x = fbtLoadBE8(key);
-    size_t fl = fbtFieldEncode(d, x, mode == 1, mode == 2);
+    /* struct-only variant: the compact integer form is never written. */
+    size_t fl = fbtFieldEncode(d, x, 0, mode == 2);
     memcpy(d + fl, key + FBTREE_SCORE_BYTES, keylen - FBTREE_SCORE_BYTES);
     return hdr + fl + (keylen - FBTREE_SCORE_BYTES);
 }
