@@ -73,6 +73,9 @@ typedef struct cmdBatch {
      * command, so sharing a line would bounce it to main on every reply byte. */
     _Alignas(CACHE_LINE_SIZE) _Atomic(int) executed;    /* entries main has finished executing; published release at client-run boundaries. */
     int delivered;                                      /* worker-owned: entries this thread has already written in STREAM/REPLY. */
+    /* Shared REPLY phase: the entries [front, back) not yet claimed, as front << 32 | back. The owner claims runs from
+     * the front, a thread with nothing left takes runs from the back. Set by fastpathStagedReplyPrepare. */
+    _Alignas(CACHE_LINE_SIZE) _Atomic(uint64_t) rcur;
     _Alignas(CACHE_LINE_SIZE) cmdEntry e[IO_BATCH_MAX]; /* own line so the first entries never share the polled line. */
 } cmdBatch;
 
@@ -117,6 +120,9 @@ int fastpathStagedRepliesDeferred(void);
 void fastpathStagedDeferredDelivered(void);
 int fastpathStagedHandoffsPending(void);
 void fastpathStagedReplyPhase(int tid);
+void fastpathStagedReplyPrepare(void);
+void fastpathStagedReplyFinish(void);
+long long fastpathStagedRepliesStolen(void);
 void fastpathStagedStreamPhase(int tid);
 void fastpathStagedStreamBegin(void);
 void fastpathStagedStreamAbort(void);

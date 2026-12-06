@@ -285,6 +285,8 @@ static void stagedOpenAndWait(int phase) {
     /* READ answers GETs and delivers deferred replies, REPLY sends replies: a write made since the last
      * flush, such as a module thread's while main slept, reaches the AOF first. */
     if ((phase == STAGED_PHASE_READ || phase == STAGED_PHASE_REPLY) && aofHoldsReplies()) flushAppendOnlyFile(0);
+    /* A REPLY phase is shared: a thread that has delivered its own replies takes some of a slower thread's. */
+    if (phase == STAGED_PHASE_REPLY) fastpathStagedReplyPrepare();
     int rc = phaseBarrierOpen(&sl_barrier, phase);
     serverAssert(rc == 0);
     sl_opens++;
@@ -296,6 +298,7 @@ static void stagedOpenAndWait(int phase) {
         fastpathStagedReplyPhase(0);
     sl_main_work_ns += stagedNowNs() - w0;
     phaseBarrierWaitAllDone(&sl_barrier, sl_main_spins);
+    if (phase == STAGED_PHASE_REPLY) fastpathStagedReplyFinish();
     stagedAccountPhase(phase, sl_active);
 }
 

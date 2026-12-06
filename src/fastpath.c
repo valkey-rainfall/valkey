@@ -63,6 +63,7 @@ typedef struct fpThread {
     list staged_leaving;
     uint64_t cur_claim_seq; /* read phase: (poller batch seq << 32) | claim index of the client being read */
     uint64_t leave_events;  /* clients this thread added to staged_leaving, ever (main reads it between phases) */
+    long long reply_stolen; /* runs of other threads' replies this thread delivered in a shared REPLY phase, ever */
     /* Write lanes (depth 0). Written by this thread in the read phase: the entries it harvested per
      * lane in harvest order, its barrier entries in order, and the lane entries of each of its
      * segments. Read by the lanes and main in the write phase; reset by the next read phase. */
@@ -1305,8 +1306,8 @@ static void fpRequeue(fpThread *t, client *c, cmdEntry *e, int n) {
 }
 
 /* Consecutive entries for one client share a writev. */
-/* Free what main did not keep in a run of entries, on the thread that produced them; no free
- * traffic through the shared inbox. Requeued entries' argv was moved to the client's queue by
+/* Free what main did not keep in a run of entries, on the thread that delivers them (the one that produced them, or
+ * in a shared REPLY phase the thread that took the run); no free traffic through the shared inbox. Requeued entries' argv was moved to the client's queue by
  * fpRequeue (set to NULL there), so this skips them. */
 static void fpFreeEntries(cmdEntry *e, int n) {
     for (int k = 0; k < n; k++) {
@@ -1816,10 +1817,11 @@ void fastpathInfo(sds *info) {
                          "fastpath_write_lane_entries:%lld\r\n"
                          "fastpath_write_barriers:%lld\r\n"
                          "fastpath_write_serial_segments:%lld\r\n"
-                         "fastpath_write_lane_prefetches:%lld\r\n",
+                         "fastpath_write_lane_prefetches:%lld\r\n"
+                         "fastpath_reply_runs_stolen:%lld\r\n",
                          fastpath_clients + (fp_handback_client != NULL), stagedWorkerCount(), server.keyspace_shard_bits, reads, writes, batches,
                          speculated, in, out, fp_stat_lane_phases, fp_stat_lane_entries, fp_stat_barriers,
-                         fp_stat_serial_segments, fp_stat_lane_prefetches);
+                         fp_stat_serial_segments, fp_stat_lane_prefetches, fastpathStagedRepliesStolen());
 }
 
 /* ---------------------------------------------------------------------------------------------
@@ -3370,13 +3372,97 @@ int fastpathStagedStreamBatchCount(void) {
     return n;
 }
 
+/* Shared REPLY phase. Main calls fastpathStagedReplyPrepare before it opens a REPLY phase and fastpathStagedReplyFinish
+ * after the barrier. In between, a thread delivers the replies of its own batches and then takes runs of replies from the
+ * batches of threads that are slower, so the phase ends when the work is done and not when the slowest thread is. */
+static _Atomic int fp_reply_shared = 0;
+
+static inline uint64_t fpRcurPack(uint32_t front, uint32_t back) {
+    return (uint64_t)front << 32 | back;
+}
+
+/* Main, between phases: every batch of every thread offers its undelivered entries. */
+void fastpathStagedReplyPrepare(void) {
+    int d = fpDepth();
+    for (int tid = 0; tid < fp_slots; tid++) {
+        fpThread *t = &fp_threads[tid];
+        for (int i = t->sb_streamed[d]; i < t->sbn[d]; i++) {
+            cmdBatch *b = t->sb[d][i];
+            atomic_store_explicit(&b->rcur, fpRcurPack((uint32_t)b->delivered, (uint32_t)b->count), memory_order_relaxed);
+        }
+    }
+    atomic_store_explicit(&fp_reply_shared, 1, memory_order_relaxed); /* published by the barrier open */
+}
+
+/* Main, after the barrier: every run of every batch is delivered, so the batches can go back to their threads. */
+void fastpathStagedReplyFinish(void) {
+    int d = fpDepth();
+    atomic_store_explicit(&fp_reply_shared, 0, memory_order_relaxed);
+    for (int tid = 0; tid < fp_slots; tid++) {
+        fpThread *t = &fp_threads[tid];
+        for (int i = 0; i < t->sbn[d]; i++) fpRecycleBatch(t, t->sb[d][i]);
+        t->sbn[d] = 0;
+        t->sb_streamed[d] = 0;
+    }
+}
+
+/* Claim and deliver runs of one batch. The owner (steal 0) takes them from the front. A thief (steal 1) takes the last
+ * run, and only when its client has no other entries in flight: its replies then cannot be delivered by two threads at
+ * once or out of order. The thief leaves the batch at the first run that fails that test. */
+static void fpReplyClaim(fpThread *t, cmdBatch *b, int steal) {
+    uint64_t cur = atomic_load_explicit(&b->rcur, memory_order_acquire);
+    for (;;) {
+        uint32_t front = (uint32_t)(cur >> 32), back = (uint32_t)cur;
+        if (front >= back) return;
+        uint32_t from, to;
+        if (!steal) {
+            client *c = b->e[front].c;
+            from = front;
+            to = front + 1;
+            while (to < back && b->e[to].c == c) to++;
+        } else {
+            client *c = b->e[back - 1].c;
+            to = back;
+            from = back - 1;
+            while (from > front && b->e[from - 1].c == c) from--;
+            if (__atomic_load_n(&c->fp_inflight, __ATOMIC_ACQUIRE) != to - from) return;
+        }
+        uint64_t next = steal ? fpRcurPack(front, from) : fpRcurPack(to, back);
+        if (!atomic_compare_exchange_weak_explicit(&b->rcur, &cur, next, memory_order_acq_rel, memory_order_acquire)) continue;
+        fpDeliverRange(t, b, (int)from, (int)to);
+        if (steal) t->reply_stolen++;
+        cur = atomic_load_explicit(&b->rcur, memory_order_acquire);
+    }
+}
+
+/* Runs of replies delivered by a thread other than the one that read them, over all threads, ever. Main reads it between
+ * phases (INFO, tests); the counters are only written inside a REPLY phase. */
+long long fastpathStagedRepliesStolen(void) {
+    long long n = 0;
+    for (int tid = 0; tid < fp_slots; tid++) n += fp_threads[tid].reply_stolen;
+    return n;
+}
+
+static void fpReplySharedPhase(fpThread *t, int tid, int d) {
+    for (int i = t->sb_streamed[d]; i < t->sbn[d]; i++) fpReplyClaim(t, t->sb[d][i], 0);
+    for (int k = 1; k < fp_slots; k++) {
+        fpThread *v = &fp_threads[(tid + k) % fp_slots];
+        for (int i = v->sb_streamed[d]; i < v->sbn[d]; i++) fpReplyClaim(t, v->sb[d][i], 1);
+    }
+}
+
 /* Reply phase, on each IO thread and on main (tid 0): write the replies not yet delivered by a
- * preceding STREAM phase, in order, then recycle every batch. Without streaming, sb_streamed and
+ * preceding STREAM phase, in order. In a shared phase main recycles the batches afterwards; otherwise (the deferred
+ * replies of a read phase, single-thread tests) the thread recycles its own. Without streaming, sb_streamed and
  * delivered are 0, so it writes all. */
 void fastpathStagedReplyPhase(int tid) {
     fpThread *t = &fp_threads[tid];
     int d = fpDepth();
     fp_cur_tid = tid;
+    if (atomic_load_explicit(&fp_reply_shared, memory_order_relaxed)) {
+        fpReplySharedPhase(t, tid, d); /* main recycles the batches in fastpathStagedReplyFinish */
+        return;
+    }
     for (int i = t->sb_streamed[d]; i < t->sbn[d]; i++) {
         cmdBatch *b = t->sb[d][i];
         if (b->delivered < b->count) fpDeliverRange(t, b, b->delivered, b->count);
