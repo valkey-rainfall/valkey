@@ -54,6 +54,7 @@ static keyStatus expireIfNeeded(serverDb *db, robj *key, robj *val, int flags);
 static int keyIsExpiredWithDictIndex(serverDb *db, robj *key, int dict_index);
 static int objectIsExpired(robj *val);
 static void dbSetValue(serverDb *db, robj *key, robj **valref, int overwrite, void **oldref);
+static robj *lookupKeyWithRef(serverDb *db, robj *key, int flags, void ***ref);
 static robj *dbFindWithDictIndex(serverDb *db, sds key, int dict_index);
 
 
@@ -85,8 +86,18 @@ static robj *dbFindWithDictIndex(serverDb *db, sds key, int dict_index);
  * expired on replicas even if the primary is lagging expiring our key via DELs
  * in the replication link. */
 robj *lookupKey(serverDb *db, robj *key, int flags) {
+    return lookupKeyWithRef(db, key, flags, NULL);
+}
+
+/* Like lookupKey(), but additionally returns the location of the entry within
+ * the keys hash table via 'ref' when the key is found (NULL otherwise). The
+ * caller can pass this reference to setKeyWithRef()/dbSetValue() to avoid a
+ * second hash table lookup, PROVIDED no operation that can move entries
+ * (insert, delete, rehash step, defrag) runs on db->keys in between. */
+static robj *lookupKeyWithRef(serverDb *db, robj *key, int flags, void ***ref) {
     int dict_index = getKVStoreIndexUsingCachedSlot(objectGetVal(key));
-    robj *val = dbFindWithDictIndex(db, objectGetVal(key), dict_index);
+    void **valref = kvstoreHashtableFindRef(db->keys, dict_index, objectGetVal(key));
+    robj *val = valref ? *valref : NULL;
     if (val) {
         /* Forcing deletion of expired keys on a replica makes the replica
          * inconsistent with the primary. We forbid it on readonly replicas, but
@@ -101,8 +112,10 @@ robj *lookupKey(serverDb *db, robj *key, int flags) {
         if (flags & LOOKUP_WRITE && !is_ro_replica) expire_flags |= EXPIRE_FORCE_DELETE_EXPIRED;
         if (flags & LOOKUP_NOEXPIRE) expire_flags |= EXPIRE_AVOID_DELETE_EXPIRED;
         if (expireIfNeededWithDictIndex(db, key, val, expire_flags, dict_index) != KEY_VALID) {
-            /* The key is no longer valid. */
+            /* The key is no longer valid. The deletion may have moved other
+             * entries, so the reference is no longer valid either. */
             val = NULL;
+            valref = NULL;
         }
     }
 
@@ -128,10 +141,13 @@ robj *lookupKey(serverDb *db, robj *key, int flags) {
         /* TODO: Use separate misses stats and notify event for WRITE */
     }
 
-    /* Charge this lookup to hot-key detection. All the policy (whether detection
-     * is on, which lookups count, and sampling) lives in hotkeys.c. */
+    /* Charge this lookup to hot-key detection. It sits after the hit/miss branch
+     * on purpose, so misses are counted by design: a repeatedly-probed key that
+     * isn't there is still real load, and is what makes key creation visible.
+     * HOTKEYS GET can therefore list a key that does not exist. */
     hotkeysRecordLookup(key, db->id, flags);
 
+    if (ref) *ref = val ? valref : NULL;
     return val;
 }
 
@@ -167,6 +183,13 @@ robj *lookupKeyWriteWithFlags(serverDb *db, robj *key, int flags) {
 
 robj *lookupKeyWrite(serverDb *db, robj *key) {
     return lookupKeyWriteWithFlags(db, key, LOOKUP_NONE);
+}
+
+/* Like lookupKeyWrite(), but additionally returns the location of the entry
+ * within the keys hash table via 'ref' when the key is found (NULL otherwise).
+ * See lookupKeyWithRef() for the validity constraints of the reference. */
+robj *lookupKeyWriteWithRef(serverDb *db, robj *key, void ***ref) {
+    return lookupKeyWithRef(db, key, LOOKUP_WRITE, ref);
 }
 
 robj *lookupKeyReadOrReply(client *c, robj *key, robj *reply) {
@@ -434,6 +457,16 @@ void dbReplaceValue(serverDb *db, robj *key, robj **valref) {
  * The client 'c' argument may be set to NULL if the operation is performed
  * in a context where there is no clear client performing the operation. */
 void setKey(client *c, serverDb *db, robj *key, robj **valref, int flags) {
+    setKeyWithRef(c, db, key, valref, flags, NULL);
+}
+
+/* Like setKey(), but accepts an optional reference to the existing entry's
+ * location in the keys hash table (as returned by lookupKeyWriteWithRef) to
+ * avoid a second hash table lookup on overwrite. 'oldref' may be NULL. It is
+ * only used when the key is known to exist, and it MUST still be valid: no
+ * operation that can move entries (insert, delete, rehash step) may have run
+ * on db->keys since the reference was obtained. */
+void setKeyWithRef(client *c, serverDb *db, robj *key, robj **valref, int flags, void **oldref) {
     int keyfound = 0;
 
     if (flags & SETKEY_ALREADY_EXIST)
@@ -448,10 +481,17 @@ void setKey(client *c, serverDb *db, robj *key, robj **valref, int flags) {
     } else if (keyfound < 0) {
         dbAddInternal(db, key, valref, 1);
     } else {
-        dbSetValue(db, key, valref, 1, NULL);
+        /* When the caller supplied a reference, verify (in debug builds) that
+         * it still points at this key's entry. Note: no hash table find here —
+         * a find would perform an incremental rehash step, which can move
+         * entries and invalidate the very reference we are checking. */
+        debugServerAssertWithInfo(c, key,
+                                  oldref == NULL || (*oldref != NULL && sdscmp(objectGetKey((robj *)*oldref),
+                                                                               objectGetVal(key)) == 0));
+        dbSetValue(db, key, valref, 1, oldref);
     }
     bgIteration_dbEntryModified(*valref);
-    if (!(flags & SETKEY_KEEPTTL)) removeExpire(db, key);
+    if (!(flags & SETKEY_KEEPTTL) && objectGetExpire(*valref) != EXPIRY_NONE) removeExpire(db, key);
     if (!(flags & SETKEY_NO_SIGNAL)) signalModifiedKey(c, db, key);
 }
 
@@ -535,6 +575,10 @@ int dbGenericDeleteWithDictIndex(serverDb *db, robj *key, int async, int flags, 
 
         return 1;
     } else {
+        /* Delete miss: the key wasn't there, so nothing was removed. Charged
+         * anyway — a client DEL/UNLINK is activity on the key name whether or
+         * not it resolves, exactly as a lookup miss is counted (lookupKey). */
+        hotkeysRecordDelete(key, db->id, flags);
         return 0;
     }
 }
@@ -766,10 +810,9 @@ int selectDb(client *c, int id) {
 
 long long dbTotalServerKeyCount(void) {
     long long total = 0;
-    int j;
-    for (j = 0; j < server.dbnum; j++) {
-        if (dbHasNoKeys(j)) continue;
-        total += kvstoreSize(server.db[j]->keys);
+    serverDb *db;
+    forEachCreatedDb(db) {
+        total += kvstoreSize(db->keys);
     }
     return total;
 }
@@ -913,7 +956,14 @@ void delGenericCommand(client *c, int lazy) {
     int numdel = 0, j;
 
     for (j = 1; j < c->argc; j++) {
-        if (expireIfNeeded(c->db, c->argv[j], NULL, 0) == KEY_DELETED) continue;
+        if (expireIfNeeded(c->db, c->argv[j], NULL, 0) == KEY_DELETED) {
+            /* The key was logically expired, so it was removed by the
+             * expire path and never reached the DB delete: without this
+             * the client's own DEL would be classified as passive expiry
+             * and counted as nothing. */
+            hotkeysRecordDelete(c->argv[j], c->db->id, DB_FLAG_KEY_DELETED);
+            continue;
+        }
         int deleted = lazy ? dbAsyncDelete(c->db, c->argv[j]) : dbSyncDelete(c->db, c->argv[j]);
         if (deleted) {
             signalModifiedKey(c, c->db, c->argv[j]);
@@ -1431,8 +1481,8 @@ void scanGenericCommandWithOptions(client *c, robj *o, unsigned long long cursor
             orderedIndexItemGetElement(item, &element, &len);
             addReplyBulkCBuffer(c, element, len);
             if (opts->only_keys) continue;
-            char buf[MAX_LONG_DOUBLE_CHARS];
-            int score_len = ld2string(buf, sizeof(buf), orderedIndexItemGetScore(item), LD_STR_AUTO);
+            char buf[MAX_D2STRING_CHARS];
+            int score_len = d2string(buf, sizeof(buf), orderedIndexItemGetScore(item));
             addReplyBulkCBuffer(c, buf, score_len);
         }
     } else {
@@ -1828,6 +1878,7 @@ static void copyDbExpiry(serverDb *target, const serverDb *source) {
 int dbSwapDatabases(int id1, int id2) {
     if (id1 < 0 || id1 >= server.dbnum || id2 < 0 || id2 >= server.dbnum) return C_ERR;
     if (id1 == id2) return C_OK;
+    bgIteration_swapdb(id1, id2);
     serverDb *db1 = createDatabaseIfNeeded(id1);
     serverDb *db2 = createDatabaseIfNeeded(id2);
     serverDb aux = *db1;
@@ -1866,6 +1917,7 @@ int dbSwapDatabases(int id1, int id2) {
      * if needed. */
     scanDatabaseForReadyKeys(db1);
     scanDatabaseForReadyKeys(db2);
+    trackingInvalidateKeysOnFlush(1);
     return C_OK;
 }
 
@@ -1881,7 +1933,7 @@ void swapMainDbWithTempDb(serverDb **tempDb) {
     for (int i = 0; i < server.dbnum; i++) {
         if (tempDb[i] == NULL && server.db[i] == NULL) continue;
         if (tempDb[i] == NULL) tempDb[i] = createDatabase(i);
-        if (server.db[i] == NULL) server.db[i] = createDatabase(i);
+        if (server.db[i] == NULL) createDatabaseIfNeeded(i);
         serverDb aux = *server.db[i];
         serverDb *activedb = server.db[i], *newdb = tempDb[i];
 
@@ -2427,6 +2479,15 @@ int getKeysUsingKeySpecs(struct serverCommand *cmd, robj **argv, int argc, int s
         first = 0;
         if (spec->begin_search_type == KSPEC_BS_INDEX) {
             first = spec->bs.index.pos;
+            /* The optional arguments holding this spec's keys were omitted, e.g.
+             * PFMERGE with no source keys. Like a missing keyword, the spec matches
+             * nothing, instead of invalidating the keys found by the other specs.
+             * An incomplete spec still defers to the getkeys callback, which may
+             * find keys elsewhere. */
+            if (first >= argc) {
+                if (spec->flags & CMD_KEY_INCOMPLETE) goto invalid_spec;
+                continue;
+            }
         } else if (spec->begin_search_type == KSPEC_BS_KEYWORD) {
             int start_index =
                 spec->bs.keyword.startfrom > 0 ? spec->bs.keyword.startfrom : argc + spec->bs.keyword.startfrom;
@@ -2462,7 +2523,7 @@ int getKeysUsingKeySpecs(struct serverCommand *cmd, robj **argv, int argc, int s
         } else if (spec->find_keys_type == KSPEC_FK_KEYNUM) {
             step = spec->fk.keynum.keystep;
             long long numkeys;
-            if (spec->fk.keynum.keynumidx >= argc) goto invalid_spec;
+            if (spec->fk.keynum.keynumidx >= argc - first) goto invalid_spec;
 
             sds keynum_str = objectGetVal(argv[first + spec->fk.keynum.keynumidx]);
             if (!string2ll(keynum_str, sdslen(keynum_str), &numkeys) || numkeys < 0) {
@@ -2757,15 +2818,17 @@ int genericGetKeys(int storeKeyOfs,
                    int argc,
                    getKeysResult *result) {
     int i, num;
+    long long ll;
     keyReference *keys;
+    sds numstr = objectGetVal(argv[keyCountOfs]);
 
-    num = atoi(objectGetVal(argv[keyCountOfs]));
     /* Sanity check. Don't return any key if the command is going to
-     * reply with syntax error. (no input keys). */
-    if (num < 1 || num > (argc - firstKeyOfs) / keyStep) {
+     * reply with an error: a key count it can't parse, or no input keys. */
+    if (!string2ll(numstr, sdslen(numstr), &ll) || ll < 1 || ll > (argc - firstKeyOfs) / keyStep) {
         result->numkeys = 0;
         return 0;
     }
+    num = (int)ll;
 
     int numkeys = storeKeyOfs ? num + 1 : num;
     keys = getKeysPrepareResult(result, numkeys);
@@ -2792,6 +2855,11 @@ int genericGetKeys(int storeKeyOfs,
 int sintercardGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result) {
     UNUSED(cmd);
     return genericGetKeys(0, 1, 2, 1, argv, argc, result);
+}
+
+int msetexGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result) {
+    UNUSED(cmd);
+    return genericGetKeys(0, 1, 2, 2, argv, argc, result);
 }
 
 int zunionInterDiffStoreGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result) {

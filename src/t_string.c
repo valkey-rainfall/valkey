@@ -82,7 +82,8 @@ void setGenericCommand(client *c,
                        int unit,
                        robj *ok_reply,
                        robj *abort_reply,
-                       robj *comparison) {
+                       robj *comparison,
+                       int comparison_idx) {
     mstime_t milliseconds = 0; /* initialized to avoid any harmness warning */
     int found = 0;
     int setkey_flags = 0;
@@ -96,7 +97,12 @@ void setGenericCommand(client *c,
         if (getGenericCommand(c) == C_ERR) goto cleanup;
     }
 
-    robj *existing_value = lookupKeyWrite(c->db, key);
+    /* Capture the entry's location in the keys table so the overwrite below
+     * can skip a second lookup. The reference stays valid because no operation
+     * that can move entries runs on db->keys between here and setKeyWithRef()
+     * (the checkAlreadyExpired path deletes the key but aborts the SET). */
+    void **oldref = NULL;
+    robj *existing_value = lookupKeyWriteWithRef(c->db, key, &oldref);
     found = existing_value != NULL;
 
     /* Handle the IFEQ or IFNE conditional check */
@@ -155,7 +161,7 @@ void setGenericCommand(client *c,
          * object is not released when adding it to the database. */
         incrRefCount(val);
     }
-    setKey(c, c->db, key, &val, setkey_flags);
+    setKeyWithRef(c, c->db, key, &val, setkey_flags, found ? oldref : NULL);
     if (expire) val = setExpire(c, c->db, key, milliseconds);
 
     /* By setting the reallocated value back into argv, we can avoid duplicating
@@ -204,8 +210,9 @@ void setGenericCommand(client *c,
         robj **argv = zmalloc((c->argc - 1) * sizeof(robj *));
         for (j = 0; j < c->argc; j++) {
             char *a = objectGetVal(c->argv[j]);
-            /* Skip GET which may be repeated multiple times. */
-            if (j >= 3 && (a[0] == 'g' || a[0] == 'G') && (a[1] == 'e' || a[1] == 'E') &&
+            /* Skip GET which may be repeated multiple times. The IFEQ/IFNE
+             * comparison value is free-form and may itself spell GET. */
+            if (j >= 3 && j != comparison_idx && (a[0] == 'g' || a[0] == 'G') && (a[1] == 'e' || a[1] == 'E') &&
                 (a[2] == 't' || a[2] == 'T') && a[3] == '\0')
                 continue;
             argv[argc++] = c->argv[j];
@@ -265,32 +272,33 @@ static int getExpireMillisecondsOrReply(client *c, robj *expire, int flags, int 
 void setCommand(client *c) {
     robj *expire = NULL;
     robj *comparison = NULL;
+    int comparison_idx;
     int unit = UNIT_SECONDS;
     int flags = ARGS_NO_FLAGS;
 
-    if (parseExtendedCommandArgumentsOrReply(c, COMMAND_SET, 3, c->argc, &flags, &unit, NULL, &expire, &comparison, NULL, NULL, NULL) != C_OK) {
+    if (parseExtendedCommandArgumentsOrReply(c, COMMAND_SET, 3, c->argc, &flags, &unit, NULL, &expire, &comparison_idx, &comparison, NULL, NULL, NULL) != C_OK) {
         return;
     }
 
     if (!c->flag.argv_borrowed) {
         c->argv[2] = tryObjectEncoding(c->argv[2]);
     }
-    setGenericCommand(c, flags, c->argv[1], c->argv[2], expire, unit, NULL, NULL, comparison);
+    setGenericCommand(c, flags, c->argv[1], c->argv[2], expire, unit, NULL, NULL, comparison, comparison_idx);
 }
 
 void setnxCommand(client *c) {
     if (!c->flag.argv_borrowed) c->argv[2] = tryObjectEncoding(c->argv[2]);
-    setGenericCommand(c, ARGS_SET_NX, c->argv[1], c->argv[2], NULL, 0, shared.cone, shared.czero, NULL);
+    setGenericCommand(c, ARGS_SET_NX, c->argv[1], c->argv[2], NULL, 0, shared.cone, shared.czero, NULL, -1);
 }
 
 void setexCommand(client *c) {
     if (!c->flag.argv_borrowed) c->argv[3] = tryObjectEncoding(c->argv[3]);
-    setGenericCommand(c, ARGS_EX | ARGS_ARGV3, c->argv[1], c->argv[3], c->argv[2], UNIT_SECONDS, NULL, NULL, NULL);
+    setGenericCommand(c, ARGS_EX | ARGS_ARGV3, c->argv[1], c->argv[3], c->argv[2], UNIT_SECONDS, NULL, NULL, NULL, -1);
 }
 
 void psetexCommand(client *c) {
     if (!c->flag.argv_borrowed) c->argv[3] = tryObjectEncoding(c->argv[3]);
-    setGenericCommand(c, ARGS_PX | ARGS_ARGV3, c->argv[1], c->argv[3], c->argv[2], UNIT_MILLISECONDS, NULL, NULL, NULL);
+    setGenericCommand(c, ARGS_PX | ARGS_ARGV3, c->argv[1], c->argv[3], c->argv[2], UNIT_MILLISECONDS, NULL, NULL, NULL, -1);
 }
 
 /* Function handling DELEX key <IFEQ | IFNE> value */
@@ -301,7 +309,7 @@ void delexCommand(client *c) {
 
     if (parseExtendedCommandArgumentsOrReply(
             c, COMMAND_DELEX, 2, c->argc,
-            &flags, NULL, NULL, NULL, &compare_val, &incrby_val, NULL, NULL) != C_OK) {
+            &flags, NULL, NULL, NULL, NULL, &compare_val, &incrby_val, NULL, NULL) != C_OK) {
         return;
     }
 
@@ -382,7 +390,7 @@ void getexCommand(client *c) {
     int unit = UNIT_SECONDS;
     int flags = ARGS_NO_FLAGS;
 
-    if (parseExtendedCommandArgumentsOrReply(c, COMMAND_GET, 2, c->argc, &flags, &unit, NULL, &expire, NULL, NULL, NULL, NULL) != C_OK) {
+    if (parseExtendedCommandArgumentsOrReply(c, COMMAND_GET, 2, c->argc, &flags, &unit, NULL, &expire, NULL, NULL, NULL, NULL, NULL) != C_OK) {
         return;
     }
 
@@ -664,7 +672,7 @@ void msetexCommand(client *c) {
         return;
     }
     if (parseExtendedCommandArgumentsOrReply(c, COMMAND_MSET, (int)args_start_idx, c->argc,
-                                             &flags, &unit, &expire_idx, &expire, NULL, NULL, NULL, NULL) != C_OK) {
+                                             &flags, &unit, &expire_idx, &expire, NULL, NULL, NULL, NULL, NULL) != C_OK) {
         return;
     }
 
@@ -722,13 +730,28 @@ void msetexCommand(client *c) {
     }
 
     /* Propagate as MSETEX numkeys key value PXAT millisecond-timestamp if there is
-     * EX/PX/EXAT flag. */
+     * EX/PX/EXAT flag. EX/PX/EXAT may be repeated and only the last one applies,
+     * so drop the earlier ones, which are a syntax error next to PXAT. */
     if (expire && !(flags & ARGS_PXAT)) {
         serverAssert(expire_idx != -1);
-        robj *milliseconds_obj = createStringObjectFromLongLong(milliseconds);
-        rewriteClientCommandArgument(c, expire_idx, shared.pxat);
-        rewriteClientCommandArgument(c, expire_idx + 1, milliseconds_obj);
-        decrRefCount(milliseconds_obj);
+        robj **argv = zmalloc(sizeof(robj *) * c->argc);
+        int argc = 0;
+        for (int j = 0; j < c->argc; j++) {
+            /* Only options are matched, keys and values may be named EX and the
+             * values may be integer encoded by now. */
+            char *opt = j >= args_start_idx ? objectGetVal(c->argv[j]) : NULL;
+            if (opt && (!strcasecmp(opt, "EX") || !strcasecmp(opt, "PX") || !strcasecmp(opt, "EXAT"))) {
+                if (j == expire_idx) {
+                    argv[argc++] = shared.pxat;
+                    argv[argc++] = createStringObjectFromLongLong(milliseconds);
+                }
+                j++; /* Skip the original expire argument. */
+            } else {
+                argv[argc++] = c->argv[j];
+                incrRefCount(c->argv[j]);
+            }
+        }
+        replaceClientCommandVector(c, argc, argv);
     }
 
     addReply(c, shared.cone);
@@ -839,7 +862,7 @@ void increxCommand(client *c) {
     long double incr_ld = 1.0L;
     int use_float = 0;
 
-    if (parseExtendedCommandArgumentsOrReply(c, COMMAND_INCREX, 2, c->argc, &flags, &unit, NULL, &expire, NULL, &incr_obj, &lbound_obj, &ubound_obj) != C_OK) {
+    if (parseExtendedCommandArgumentsOrReply(c, COMMAND_INCREX, 2, c->argc, &flags, &unit, NULL, &expire, NULL, NULL, &incr_obj, &lbound_obj, &ubound_obj) != C_OK) {
         return;
     }
 
