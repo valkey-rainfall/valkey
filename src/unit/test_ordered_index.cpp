@@ -2176,9 +2176,8 @@ TEST_F(OrderedIndexTest, EstimateStructureMemoryTracksTreeShape) {
     ASSERT_GT(small_members, 0UL);
 
     /* Reference tree: members of 8 B, so each key is 16 B with the score and
-     * each record is 17 B. That is not smaller than an escape record in
-     * either layout (10 B, or 17 B in a sanitizer build), so the escape tree
-     * cannot need more nodes than this one. */
+     * each record is 17 B. That is not smaller than an escape record
+     * (17 B), so the escape tree cannot need more nodes than this one. */
     static_assert(1 + 8 + 8 >= FBTREE_ITEM_ESC_RECORD, "reference record must cover the escape record");
     orderedIndexFree(oi);
     oi = orderedIndexCreate();

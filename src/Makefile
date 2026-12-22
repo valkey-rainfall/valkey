@@ -116,9 +116,8 @@ ifeq ($(SANITIZER),thread)
 	LDFLAGS+=-fsanitize=thread
 else
 ifeq ($(SANITIZER),leak)
-	# gcc has no macro for -fsanitize=leak, so name the layout that the leak scan needs.
 	MALLOC=libc
-	CFLAGS+=-fsanitize=leak -fno-omit-frame-pointer -DFBTREE_ESC_ALIGNED=1
+	CFLAGS+=-fsanitize=leak -fno-omit-frame-pointer
 	LDFLAGS+=-fsanitize=leak
 else
     $(error "unknown sanitizer=${SANITIZER}")

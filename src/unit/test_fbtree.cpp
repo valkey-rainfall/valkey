@@ -7041,15 +7041,10 @@ TEST_F(FbtreeTest, DefragRelocatesLeavesWithMixedKeys) {
 /* Escaped keys (above FBTREE_EMBED_MAX_KEY, member 128 to 300 B with the
  * 8 B score): the leaf holds only the escape record. Insert, delete, pop,
  * split, grow, shrink and defrag move that record to any address, so the
- * pointer must follow it and the keys must stay readable and in order. Under
- * the address sanitizer the pointer is 8-aligned and the record is 17 B;
- * otherwise it sits at the handle and the record is 10 B. */
+ * pointer must follow it and the keys must stay readable and in order. The
+ * pointer is always 8-aligned and the record is 17 B. */
 TEST_F(FbtreeTest, EscapedKeys136To308ChurnDefragKeepsKeysAndOrder) {
-#ifdef FBTREE_ESC_ALIGNED
     EXPECT_EQ(FBTREE_ITEM_ESC_RECORD, 17);
-#else
-    EXPECT_EQ(FBTREE_ITEM_ESC_RECORD, 10);
-#endif
     uint32_t seed = 4242;
     int counter = 0;
     std::vector<sds> live;

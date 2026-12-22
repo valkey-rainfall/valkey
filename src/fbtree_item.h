@@ -48,29 +48,12 @@ static_assert(FBTREE_EMBED_MAX_KEY >= FBTREE_ITEM_SHORT_MAX_KEY && FBTREE_EMBED_
 
 /* Largest record: 2 B header, 8 B score, member. */
 #define FBTREE_ITEM_MAX_RECORD (2 + FBTREE_EMBED_MAX_KEY)
-/* An escape record: 2 B header, then the 8 B sds pointer at the handle. The
- * pointer is not 8-aligned, so a sanitizer build, whose leak scan only sees
- * aligned pointers, keeps it at the first 8-aligned address instead (15 B,
- * offset 0..7 from the handle): then the record is 17 B. The leak scanner
- * (LeakSanitizer) has the same limit, so the aligned layout is also used when
- * it runs alone. gcc has no predefined macro for -fsanitize=leak: build with
- * -DFBTREE_ESC_ALIGNED=1 (make SANITIZER=leak does this). */
-#if defined(__SANITIZE_ADDRESS__)
-#ifndef FBTREE_ESC_ALIGNED
-#define FBTREE_ESC_ALIGNED 1
-#endif
-#elif defined(__has_feature)
-#if __has_feature(address_sanitizer) || __has_feature(leak_sanitizer)
-#ifndef FBTREE_ESC_ALIGNED
-#define FBTREE_ESC_ALIGNED 1
-#endif
-#endif
-#endif
-#ifdef FBTREE_ESC_ALIGNED
+/* An escape record: 2 B header, then the 8 B sds pointer at the first 8-aligned
+ * address from the handle (offset 0..7), so the record is 2 + 7 + 8 = 17 B. The
+ * pointer is always 8-aligned, in every build: the leak scanners of valgrind
+ * memcheck and LeakSanitizer only read aligned words, and an unaligned pointer
+ * makes them report the escaped member as lost. */
 #define FBTREE_ITEM_ESC_RECORD (2 + 7 + 8)
-#else
-#define FBTREE_ITEM_ESC_RECORD (2 + 8)
-#endif
 
 #define FBTREE_SCORE_BYTES 8
 
@@ -87,12 +70,7 @@ static inline int fbtreeItemIsEscape(const char *item) {
 }
 /* Offset of the sds pointer from an escape handle. */
 static inline size_t fbtEscOff(const char *item) {
-#ifdef FBTREE_ESC_ALIGNED
     return (size_t)(-(uintptr_t)item) & 7;
-#else
-    (void)item;
-    return 0;
-#endif
 }
 static inline sds fbtreeItemEscapeSds(const char *item) {
     sds s;
@@ -104,8 +82,7 @@ static inline void fbtreeItemSetEscapeSds(char *item, sds s) {
 }
 /* Copy a record of `sz` bytes whose handle is `src` (header `hdr` bytes before
  * it) to the record start `dst_rec`, which may overlap the source. An escape
- * record gets its pointer re-placed at the offset of the new handle (0, or the
- * aligned offset in a sanitizer build). */
+ * record gets its pointer re-placed at the aligned offset of the new handle. */
 static inline void fbtreeItemCopyRecord(char *dst_rec, const char *src, size_t hdr, size_t sz) {
     int esc = hdr == 2 && (unsigned char)src[-2] == FBTREE_ITEM_ESC;
     sds s = esc ? fbtreeItemEscapeSds(src) : NULL;
